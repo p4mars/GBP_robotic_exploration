@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from cslam_bridge.odometry import drifted_odometry
+from cslam_bridge.run_data import CameraStream, load_run
+from multi_rover_setup.cameras import quat_xyzw_to_matrix
+
+
+TARGET_OFFSET_M = 0.2   # same as _VISIBILITY_TARGET_OFFSET_M in multi_rover_setup/setup.py
+
+
+@dataclass
+class Observation:
+    observer: int       # rover index i
+    target: int         # rover index j
+    frame: int          # index into streams[i].poses / odom[i]
+    z: np.ndarray       # (3,) noisy u, v range
+    sigma: np.ndarray   # (3, ) std devs used for this observation
+
+@dataclass
+class RunData:
+    streams: list[CameraStream]     # GT camera poses (N,4,4), K, stamps
+    odom: list[np.ndarray]          # per rover (N,4,4), camera pose in its odom frame
+    offsets: list[np.ndarray]       # per rover (3,), o_j in camera frame
+    observations: list[Observation]
+    gt_frames: list[np.ndarray]     # per rover (4,4) = streams[i].poses[0]
+
+
+def read_base_poses(
+    run_dir: str | Path,
+    n_rovers: int
+    ) -> list[np.ndarray]:
+    """ read trajecotries.csv """
+
+    run_dir = Path(run_dir).resolve()
+    trajectories_file = run_dir / "trajectories.csv"
+    if not trajectories_file.is_file():
+        raise FileNotFoundError(f"no trajectories.csv in {run_dir}")
+
+    with open(trajectories_file, newline="") as f:
+        rows = list(csv.DictReader(f))
+    
+    n_frames = len(rows) // n_rovers
+    poses = [np.full((n_frames, 4, 4), np.nan) for rover in range(n_rovers)] # one np.ndarray per rover
+
+    for row in rows:
+        quats = quat_xyzw_to_matrix(
+            np.array([row['qx'], row['qy'], row['qz'], row['qw']])
+        )
+        trans = np.array([row['x'], row['y'], row['z']])
+        
+        # (4, 4) Transformation matrix
+        T = np.eye(4)
+        T[:3, :3] = quats
+        T[:3, 3] = trans
+
+        rover_id = int(row['rover'].split("_")[-1])
+        poses[rover_id][int(row['frame'])] = T
+        
+    return poses
+
+def target_offset(
+    cam_poses: np.ndarray,
+    base_poses: np.ndarray
+    ) -> np.ndarray:
+    """ compute median target offset """
+
+    pts_w = base_poses[:, :3, 3] + np.array([0.0, 0.0, TARGET_OFFSET_M])
+    pts_cam = np.einsum("nij,nj->ni", np.linalg.inv(cam_poses)[:, :3, :3], pts_w - cam_poses[:, :3, 3])
+    
+    return np.median(pts_cam, axis=0)
+
+def read_observations(
+    run_dir: str,
+    *,
+    sigma_px: float=2.0, # artificial noise on pixel position
+    range_rel: float=0.02,
+    range_abs: float=0.05,
+    every_s: float=1.0,
+    fps: float=12.5,
+    seed: int=0
+    ) -> list[Observation]:
+    """ read observations.csv """
+
+    run_dir = Path(run_dir).resolve()
+    observations_file = run_dir / "observations.csv"
+    if not observations_file.is_file():
+        raise FileNotFoundError(f"no observations.csv in {run_dir}")
+
+    with open(observations_file, newline="") as f:
+        rows = list(csv.DictReader(f))
+
+    rng = np.random.default_rng(seed)
+    observations = []
+    for row in rows:
+        if (
+            row['visible'] == '0' # visible only
+            or
+            int(row['frame']) % round(every_s * fps) != 0 # only every second
+        ): continue
+        
+        i = int(row["observer"].split("__")[0].rsplit("_", 1)[1])
+        j = int(row["target"].split("_")[-1])
+
+        # uncertainty
+        r = float(row['range_m'])
+        sigma = np.array([sigma_px, sigma_px, range_rel * r + range_abs])
+        z = np.array([float(row['u']), float(row['v']), r]) + rng.normal(0.0, sigma)
+
+        obs = Observation(
+            observer = i,
+            target = j,
+            frame = int(row['frame']),
+            z = z,
+            sigma = sigma
+        )
+
+        observations.append(obs)
+    return observations
+
+def load(
+    run_dir: str | Path,
+    *,
+    trans_sigma: float = 0.0,
+    **obs_kwargs
+    ) -> RunData:
+    pass
+
