@@ -20,9 +20,9 @@ def solve_reference(
     n = len(F0)
 
     def residuals(x):
-    """
-    Stacks all residuals into one long vector.
-    """
+        """
+        Stacks all residuals into one long vector.
+        """
         F = [F0[k] @ exp(x[6 * k: 6 * k + 6]) for k in range(n)]
         r = [f.residual(F[f.i], F[f.j]) / f.sigma for f in factors]   # observations
         r += [log(inv(p.mean) @ F[p.var]) / p.sigma for p in priors]  # priors
