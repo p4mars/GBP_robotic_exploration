@@ -20,7 +20,7 @@ class Gaussian:
     @staticmethod
     def zeros(
         dim: int
-        ) -> Gaussian:
+    ) -> Gaussian:
         """
         No information at all
         """
@@ -32,7 +32,7 @@ class Gaussian:
     def __add__(
         self,
         other: Gaussian
-        ) -> Gaussian:
+    ) -> Gaussian:
         """
         product of the two densities
         """
@@ -44,7 +44,7 @@ class Gaussian:
     def __sub__(
         self,
         other: Gaussian
-        ) -> Gaussian:
+    ) -> Gaussian:
         """
         division of the two densities
         """
@@ -75,10 +75,78 @@ class Gaussian:
         )
 
 
+@dataclass
+class VariableNode:
+    mean: np.ndarray                                                      # (4,4) F̄_k
+    prior: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    belief: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    factor_ids: list[int] = field(default_factory=list)                   # indices into GBPGraph.factors
+
+
+@dataclass
+class FactorNode:
+    """
+    Ownership: the node belongs to the observer i (it holds i's measurements); 
+    msg_to_i and inbox_i stay on rover i, msg_to_j and inbox_j cross the radio link.
+    """
+    i: int                                                         # observer rover
+    j: int                                                         # target rover
+    observations: list[ObservationFactor]                          # all obs of this (i, j) pair
+    linear: Gaussian = field(default_factory=lambda: Gaussian.zeros(12))    # 12-D: over (δ_i, δ_j)
+    inbox_i: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    inbox_j: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    msg_to_i: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    msg_to_j: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+
+
+@dataclass
+class GBPGraph:
+    variables: list[VariableNode]
+    factors: list[FactorNode]
+    priors: list[PriorFactor]
+
+
+def build_graph(
+    obs_factors: list[ObservationFactor],
+    priors: list[PriorFactor],
+    F_init: list[np.ndarray]
+) -> GBPGraph:
+    """
+    Build the factor graph: one VariableNode per rover (mean = copy of F_init[k]) and one FactorNode
+    per ordered (observer i, target j) pair holding all its observations, linked via factor_ids.
+    Gaussians start at zero and priors are stored unchanged
+    """
+
+    variables = [
+        VariableNode(mean=np.array(F, dtype=float, copy=True))
+        for F in F_init
+        ]
+    
+    by_pair: dict[
+        tuple[int, int],
+        list[ObservationFactor]
+        ] = {}
+
+    for f in obs_factors:
+        by_pair.setdefault((f.i, f.j), []).append(f)
+
+    factors = []
+    for k, ((i, j), obs) in enumerate(by_pair.items()):
+        factors.append(FactorNode(i, j, obs))
+        variables[i].factor_ids.append(k)
+        variables[j].factor_ids.append(k)
+
+    return GBPGraph(
+        variables=variables,
+        factors=factors,
+        priors=priors
+    )
+
+
 def marginalize(
     g: Gaussian,        # Gaussian(12) over (δ_i, δ_j)
     keep: slice         # FIRST or SECOND
-    ) -> Gaussian:
+) -> Gaussian:
     """
     A factor between rovers i and j holds a 12-dim Gaussian. 
     Rover i can only receive a 6-dim message about itself
