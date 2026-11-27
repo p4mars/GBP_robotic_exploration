@@ -110,3 +110,17 @@ def marginalize(
         Lam=Lam_marg,
         eta=eta_marg
     )
+
+def damp(
+    new: Gaussian,
+    old: Gaussian,
+    beta: float         # damping factor, b=0: no damping
+    ) -> Gaussian:
+    """
+    messages change more slowly, which helps when GBP oscillates (noisy real data, bad initialization). 
+    On the synthetic scene damping only slowed convergence down
+    """
+    return Gaussian(
+        eta = (1 - beta) * new.eta + beta * old.eta,
+        Lam = (1 - beta) * new.Lam + beta * old.Lam
+    )
