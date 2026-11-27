@@ -113,3 +113,23 @@ class PriorFactor:
         J = np.eye(6)   # approximation J≈I for small errors
 
         return -J.T @ W @ r0, J.T @ W @ J
+
+def build_factors(
+    data # RunData (no type-hint to avoid circular dependency)
+    ) -> list[ObservationFactor]:
+    """
+    One ObservationFactor per observation in a RunData (from gbp.data.load)
+    """
+    return [
+        ObservationFactor(
+            i=o.observer,
+            j=o.target,
+            c_i=data.odom[o.observer][o.frame],
+            c_j=data.odom[o.target][o.frame],
+            o_j=data.offsets[o.target],
+            K=data.streams[o.observer].K,
+            z=o.z,
+            sigma=o.sigma,
+        )
+        for o in data.observations
+    ]

@@ -127,7 +127,43 @@ def load(
     run_dir: str | Path,
     *,
     trans_sigma: float = 0.0,
-    **obs_kwargs
+    yaw_bias_deg_per_m: float = 0.0,
+    yaw_sigma_deg_per_m: float = 0.0,
+    **obs_kwargs,
     ) -> RunData:
-    pass
+    """Everything approach A needs from one recorded run.
 
+    obs_kwargs go to read_observations (sigma_px, range_rel, range_abs, every_s, fps, seed).
+    """
+    run_dir = Path(run_dir).resolve()
+
+    streams = load_run(run_dir)                       # one CameraStream per rover, rover order
+    n_rovers = len(streams)
+
+    odom = [
+        drifted_odometry(
+            s.poses,
+            trans_sigma=trans_sigma,
+            yaw_bias_deg_per_m=yaw_bias_deg_per_m,
+            yaw_sigma_deg_per_m=yaw_sigma_deg_per_m,
+            seed=s.robot_id,
+        )
+        for s in streams
+    ]
+
+    base_poses = read_base_poses(run_dir, n_rovers)
+    for k, (s, b) in enumerate(zip(streams, base_poses)):
+        if len(s.poses) != len(b):
+            raise ValueError(f"rover {k}: {len(s.poses)} camera frames but {len(b)} trajectory rows")
+    offsets = [target_offset(s.poses, b) for s, b in zip(streams, base_poses)]
+
+    observations = read_observations(run_dir, **obs_kwargs)
+    gt_frames = [s.poses[0] for s in streams]          # true F_i, because odom[0] = I
+
+    return RunData(
+        streams=streams,
+        odom=odom,
+        offsets=offsets,
+        observations=observations,
+        gt_frames=gt_frames,
+    )
