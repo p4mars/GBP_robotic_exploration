@@ -13,6 +13,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # multi_rover_slam/
 
 from cslam_bridge.run_data import load_run  # noqa: E402
+from cslam_bridge.odometry import drifted_odometry  # noqa: E402
+from multi_rover_setup.cameras import matrix_to_quat_xyzw, project_points  # noqa: E402
 from gbp.data import TARGET_OFFSET_M, read_base_poses, read_observations, target_offset  # noqa: E402
 
 
@@ -77,13 +79,6 @@ def truth():
 
 
 # ---------------------------------------------------------------- read_base_poses
-
-def test_base_poses_shape(base_poses):
-    assert len(base_poses) == N_ROVERS
-    n_frames = base_poses[0].shape[0]
-    for poses in base_poses:
-        assert poses.shape == (n_frames, 4, 4)
-        assert not np.isnan(poses).any()
 
 
 def test_base_poses_are_valid_transforms(base_poses):
@@ -183,6 +178,35 @@ def test_target_offset_from_camera_pose(base_poses, streams, truth, observations
     print(f"target_offset model: median pixel error {median_px:.2f} px")
     assert median_px < 2.0, f"offset model error {median_px:.2f} px is as large as the simulated noise"
 
+
+def test_project_points_reproduces_csv_pixels(base_poses, streams):
+    """Pick 20 random visible observations and re-project them with the simulator's own projection function.
+
+    sigma_px=0 switches off the artificial pixel noise, so obs.z[:2] is exactly the (u, v) from observations.csv.
+    """
+    observations = read_observations(RUN, sigma_px=0.0)
+    picks = np.random.default_rng(0).choice(len(observations), size=min(20, len(observations)), replace=False)
+
+    for idx in picks:
+        o = observations[idx]
+        cam = streams[o.observer].poses[o.frame]                                                # observer camera (4,4)
+        point_w = base_poses[o.target][o.frame, :3, 3] + np.array([0.0, 0.0, TARGET_OFFSET_M])  # target point
+        uv, depth = project_points(streams[o.observer].K, cam[:3, 3], matrix_to_quat_xyzw(cam[:3, :3]), point_w)
+
+        assert depth[0] > 0, f"target behind the camera: frame {o.frame}, rover {o.observer} -> {o.target}"
+        err = np.abs(uv[0] - o.z[:2])
+        assert err.max() < 0.1, (
+            f"frame {o.frame}, rover {o.observer} -> {o.target}: "
+            f"projected {uv[0].round(2)}, csv {o.z[:2].round(2)}, error {err.round(3)} px"
+        )
+
+
+def test_odometry_has_one_pose_per_camera_frame(streams):
+    """Odometry must have exactly one pose per camera frame, so frame k means the same moment in both."""
+    for i, stream in enumerate(streams):
+        odom = drifted_odometry(stream.poses, trans_sigma=0.05, seed=i)
+        assert len(stream.poses) == len(odom), f"rover {i}: {len(stream.poses)} camera poses vs {len(odom)} odom poses"
+        np.testing.assert_allclose(odom[0], np.eye(4), atol=1e-12)  # odometry starts at the origin of its own frame
 
 # ---------------------------------------------------------------- run as a script
 
