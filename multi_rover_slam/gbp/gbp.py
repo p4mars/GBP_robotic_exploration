@@ -143,6 +143,37 @@ def build_graph(
     )
 
 
+def linearize(graph: GBPGraph) -> None:
+    """
+    Linearize every prior and observation factor at the current means F̄_k (one Gauss-Newton step).
+    Fills VariableNode.prior/belief and FactorNode.linear, and resets all messages to zero,
+    because messages from an old linearization point mean nothing at the new one.
+    """
+    V = graph.variables                                         # list[VariableNode], one per rover
+
+    # 1. priors -> 6-D Gaussian on the rover's own tangent δ_k
+    for v in V:
+        v.prior = Gaussian.zeros(6)                             # forget the old linearization
+    for p in graph.priors:                                      # p: PriorFactor
+        eta, Lam = p.linearize(V[p.var].mean)                   # (6,), (6,6) at the current F̄_k
+        V[p.var].prior = V[p.var].prior + Gaussian(eta, Lam)    # several priors on one rover simply add
+    for v in V:
+        v.belief = v.prior.copy()                               # no messages yet: belief = prior
+
+    # 2. observation factors -> one 12-D Gaussian per pair node, over (δ_i, δ_j)
+    for fn in graph.factors:                                    # fn: FactorNode
+        fn.linear = Gaussian.zeros(12)
+        for f in fn.observations:                               # f: ObservationFactor of this (i, j) pair
+            eta, Lam = f.linearize(V[fn.i].mean, V[fn.j].mean)  # (12,), (12,12)
+            fn.linear = fn.linear + Gaussian(eta, Lam)          # product of factors = sum in info form
+
+        # 3. reset messages: they were computed around the old means
+        fn.inbox_i = Gaussian.zeros(6)
+        fn.inbox_j = Gaussian.zeros(6)
+        fn.msg_to_i = Gaussian.zeros(6)
+        fn.msg_to_j = Gaussian.zeros(6)
+
+
 def marginalize(
     g: Gaussian,        # Gaussian(12) over (δ_i, δ_j)
     keep: slice         # FIRST or SECOND
