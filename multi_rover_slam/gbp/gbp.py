@@ -223,3 +223,26 @@ def damp(
         eta = (1 - beta) * new.eta + beta * old.eta,
         Lam = (1 - beta) * new.Lam + beta * old.Lam
     )
+
+def factor_message(
+    linear: Gaussian,       # (12,12) the factor's own infortmation
+    incoming: Gaussian,     # (6,6) what the other rover believes minus what this factor told it
+    to_first: bool          # True: message to i, False: message to j
+) -> Gaussian:              # message
+    """
+    Takes the observing rover's own information about (delta_i, delta_j), adds what the 
+    other rover currently believes about itself, then integrates the other rover out
+    """
+
+    keep = FIRST if to_first else SECOND    # slice
+    other = SECOND if to_first else FIRST   # slice
+
+    g = linear.copy()
+    g.eta[other] += incoming.eta
+    g.Lam[other, other] += incoming.Lam
+
+    return marginalize(
+        g=g,
+        keep=keep
+    )
+
