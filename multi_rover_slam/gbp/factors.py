@@ -40,8 +40,10 @@ def predict(
 @dataclass
 class ObservationFactor:
     """
+    Between two VariableNodes, sends messages.
     Each factor links some variables and says how well a given guess for them fits 
     what was measured
+    = how two rovers sit relative to each other ("i saw j at (u, v, range)")
     """
     i: int              # observing rover id
     j: int              # observed rover id
@@ -87,16 +89,22 @@ class ObservationFactor:
         """
         Information form (eta, Lam)
         """
-        r0 = self.residual(F_i, F_j)
+        r0 = self.residual(F_i, F_j) # residual: (3,): predicted minus measured (u, v, range)
         W = np.diag(1.0 / self.sigma**2)
         J =  self.jacobian(F_i, F_j, eps)
 
-        return -J.T @ W @ r0, J.T @ W @ J
-
+        return (
+            -J.T @ W @ r0,  # (6,) lambda
+            J.T @ W @ J     # (6,6) eta
+            )
 
 
 @dataclass
 class PriorFactor:
+    """
+    = where one rover's frame should be ("F_0 ≈ I")
+    Is not a node, added directly into VariableNode.prior
+    """
     var: int            # Which rover's frame F_var it applies to
     mean: np.ndarray    # (4,4) pose that the prior pulls F towards (rover 0: identity)
     sigma: np.ndarray   # (6,) how tihjtly it pulls: [rot ×3 (rad), trans ×3 (m)]
@@ -104,15 +112,16 @@ class PriorFactor:
     def linearize(
         self,
         F: np.ndarray
-        ) -> tuple[np.ndarray, np.ndarray]:
+        ) -> tuple[np.ndarray, np.ndarray]:  # [eta, lambda]
 
-        r0 = log(
-            inv(self.mean) @ F
-        )
+        r0 = log(inv(self.mean) @ F) # residual
         W = np.diag(1.0 / self.sigma**2)
         J = np.eye(6)   # approximation J≈I for small errors
 
-        return -J.T @ W @ r0, J.T @ W @ J
+        return (
+            -J.T @ W @ r0,  # (6,) lambda
+            J.T @ W @ J     # (6,6) eta
+            )
 
 def build_factors(
     data # RunData (no type-hint to avoid circular dependency)
