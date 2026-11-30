@@ -283,3 +283,38 @@ def joint_system(
         joint_gaussian.Lam[np.ix_(idx, idx)] += factor_node.linear.Lam # np.ix_() -> block from diagonals
 
     return joint_gaussian
+
+def update_beliefs(
+    graph: GBPGraph
+) -> float: # the "change"
+    """
+    Each rover combines its prior with every message its factors sent it.
+    gbp belief: belief_k.
+ = prior_k + Σ msg_to_k
+    """
+    largest_change = 0.0
+    for k, rover in enumerate(graph.variables):     # rover: VariableNode
+        new_belief = rover.prior.copy()             # new_belief: Gaussian
+
+        for fid in rover.factor_ids: 
+            factor_node = graph.factors[fid]        # factor_node: FactorNode
+
+            if factor_node.i == k:
+                new_belief = new_belief + factor_node.msg_to_i
+            
+            if factor_node.j == k:
+                new_belief = new_belief + factor_node.msg_to_j
+
+        change = (                                  # belief.mean(): (6,) vector
+            np.abs(new_belief.mean() - rover.belief.mean())
+            ).max()
+        largest_change = max(
+            float(change),
+            largest_change
+            )
+        
+        rover.belief = new_belief
+
+    return largest_change
+
+
