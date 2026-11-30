@@ -53,9 +53,9 @@ class Gaussian:
             Lam = self.Lam - other.Lam
         )
 
-    def mean(self) -> np.ndarray:   # (d,)
+    def mean(self) -> np.ndarray:   # (d,) μ
         """
-        solve for Lam @ x = eta
+        solve for Lam @ mu = eta
         """
         return np.linalg.solve(self.Lam, self.eta)
 
@@ -142,8 +142,9 @@ def build_graph(
         priors=priors
     )
 
-
-def linearize(graph: GBPGraph) -> None:
+def linearize(
+    graph: GBPGraph
+) -> None:
     """
     Linearize every prior and observation factor at the current means F̄_k (one Gauss-Newton step).
     Fills VariableNode.prior/belief and FactorNode.linear, and resets all messages to zero,
@@ -151,7 +152,7 @@ def linearize(graph: GBPGraph) -> None:
     """
     V = graph.variables                                         # list[VariableNode], one per rover
 
-    # 1. priors -> 6-D Gaussian on the rover's own tangent δ_k
+    # priors -> 6-D Gaussian on the rover's own tangent δ_k
     for v in V:
         v.prior = Gaussian.zeros(6)                             # forget the old linearization
     for p in graph.priors:                                      # p: PriorFactor
@@ -160,19 +161,18 @@ def linearize(graph: GBPGraph) -> None:
     for v in V:
         v.belief = v.prior.copy()                               # no messages yet: belief = prior
 
-    # 2. observation factors -> one 12-D Gaussian per pair node, over (δ_i, δ_j)
+    # observation factors -> one 12-D Gaussian per pair node, over (δ_i, δ_j)
     for fn in graph.factors:                                    # fn: FactorNode
         fn.linear = Gaussian.zeros(12)
         for f in fn.observations:                               # f: ObservationFactor of this (i, j) pair
             eta, Lam = f.linearize(V[fn.i].mean, V[fn.j].mean)  # (12,), (12,12)
             fn.linear = fn.linear + Gaussian(eta, Lam)          # product of factors = sum in info form
 
-        # 3. reset messages: they were computed around the old means
+        # reset messages: they were computed around the old means
         fn.inbox_i = Gaussian.zeros(6)
         fn.inbox_j = Gaussian.zeros(6)
         fn.msg_to_i = Gaussian.zeros(6)
         fn.msg_to_j = Gaussian.zeros(6)
-
 
 def marginalize(
     g: Gaussian,        # Gaussian(12) over (δ_i, δ_j)
@@ -206,7 +206,7 @@ def marginalize(
     Lam_marg = Lam_aa - Lam_ab @ Lam_bb_inv @ Lam_ba   # (6, 6)
 
     return Gaussian(
-        Lam=Lam_marg,
+        Lam=0.5 * (Lam_marg + Lam_marg.T),  # symmetry
         eta=eta_marg
     )
 
@@ -214,7 +214,7 @@ def damp(
     new: Gaussian,
     old: Gaussian,
     beta: float         # damping factor, b=0: no damping
-    ) -> Gaussian:
+) -> Gaussian:  
     """
     messages change more slowly, which helps when GBP oscillates (noisy real data, bad initialization). 
     On the synthetic scene damping only slowed convergence down
