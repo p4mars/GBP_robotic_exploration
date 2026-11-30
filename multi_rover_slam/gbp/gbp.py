@@ -89,10 +89,10 @@ class FactorNode:
     Ownership: the node belongs to the observer i (it holds i's measurements); 
     msg_to_i and inbox_i stay on rover i, msg_to_j and inbox_j cross the radio link.
     """
-    i: int                                                         # observer rover
-    j: int                                                         # target rover
-    observations: list[ObservationFactor]                          # all obs of this (i, j) pair
-    linear: Gaussian = field(default_factory=lambda: Gaussian.zeros(12))    # 12-D: over (δ_i, δ_j)
+    i: int # observer rover
+    j: int # target rover
+    observations: list[ObservationFactor]  # all obs of this (i, j) pair
+    linear: Gaussian = field(default_factory=lambda: Gaussian.zeros(12)) # 12-D: over (δ_i, δ_j)
     inbox_i: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
     inbox_j: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
     msg_to_i: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
@@ -112,13 +112,19 @@ def build_graph(
     F_init: list[np.ndarray]
 ) -> GBPGraph:
     """
-    Build the factor graph: one VariableNode per rover (mean = copy of F_init[k]) and one FactorNode
-    per ordered (observer i, target j) pair holding all its observations, linked via factor_ids.
-    Gaussians start at zero and priors are stored unchanged
+    - one VariableNode per rover (mean = copy of F_init[k])
+    - one FactorNode per ordered (observer i, target j) pair holding all its observations,
+      linked via factor_ids
+    Gaussians start at zero and priors are stored unchanged.
     """
 
+    # init VariableNodes
     variables = [
-        VariableNode(mean=np.array(F, dtype=float, copy=True))
+        VariableNode(
+            mean=np.array(F, dtype=float, copy=True),
+            # prior and belief initialized as Gaussian.zeros(6)
+            # factor_ids initialized as empty list
+            )
         for F in F_init
         ]
     
@@ -130,9 +136,16 @@ def build_graph(
     for f in obs_factors:
         by_pair.setdefault((f.i, f.j), []).append(f)
 
+    # init FactorNodes
     factors = []
     for k, ((i, j), obs) in enumerate(by_pair.items()):
-        factors.append(FactorNode(i, j, obs))
+        factors.append(
+            FactorNode(
+                i,  # observing rover index
+                j,  # target rover index
+                obs # ObservationFactors hold all the measurements
+            )
+        )
         variables[i].factor_ids.append(k)
         variables[j].factor_ids.append(k)
 
