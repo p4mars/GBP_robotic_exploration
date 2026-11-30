@@ -166,13 +166,13 @@ def linearize(
     V = graph.variables                                         # list[VariableNode], one per rover
 
     # priors -> 6-D Gaussian on the rover's own tangent δ_k
-    for v in V:
-        v.prior = Gaussian.zeros(6)                             # forget the old linearization
+    for rover in V:
+        rover.prior = Gaussian.zeros(6)                         # forget the old linearization
     for p in graph.priors:                                      # p: PriorFactor
         eta, Lam = p.linearize(V[p.var].mean)                   # (6,), (6,6) at the current F̄_k
         V[p.var].prior = V[p.var].prior + Gaussian(eta, Lam)    # several priors on one rover simply add
-    for v in V:
-        v.belief = v.prior.copy()                               # no messages yet: belief = prior
+    for rover in V:
+        rover.belief = rover.prior.copy()                       # no messages yet: belief = prior
 
     # observation factors -> one 12-D Gaussian per pair node, over (δ_i, δ_j)
     for fn in graph.factors:                                    # fn: FactorNode
@@ -259,3 +259,27 @@ def factor_message(
         keep=keep
     )
 
+def joint_system(
+    graph: GBPGraph
+) -> Gaussian:
+    """
+    One big Gaussian over all 6n step numbers.
+    Not used by gbp, ground truth for testing
+    """
+    # init empty Gaussian over all rovers
+    joint_gaussian = Gaussian.zeros(6 * len(graph.variables))
+
+    # add each rover's prior on its diagonal block
+    for k, rover in enumerate(graph.variables):
+        s = slice(6*k, 6*k + 6)
+        joint_gaussian.eta[s] += rover.prior.eta
+        joint_gaussian.Lam[s, s] += rover.prior.Lam
+    
+    # add summed relative measurements into the (i, j) rows/cols
+    for factor_node in graph.factors:
+        i, j = factor_node.i, factor_node.j   # observer, target
+        idx = np.r_[6*i:6*i + 6, 6*j:6*j + 6] # (12,) int: rows of δ_i, then rows of δ_j in joint_gaussian
+        joint_gaussian.eta[idx] += factor_node.linear.eta
+        joint_gaussian.Lam[np.ix_(idx, idx)] += factor_node.linear.Lam # np.ix_() -> block from diagonals
+
+    return joint_gaussian
