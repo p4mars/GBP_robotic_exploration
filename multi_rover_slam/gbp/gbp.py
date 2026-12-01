@@ -106,6 +106,33 @@ class GBPGraph:
     priors: list[PriorFactor]
 
 
+@dataclass
+class Comm:
+    drop_prob: float = 0.0
+    seed: int = 0
+    sent: dict = field(default_factory=lambda: defaultdict(int))
+    dropped: int = 0
+
+    def __post_init__(self) -> None:
+        # depends on seed, so it can't be a field default
+        self.rng = np.random.default_rng(self.seed)
+
+    def deliver(
+        self,
+        src: int,   # sending rover
+        dst: int    # receiving rover
+    ) -> bool:
+        """
+        Simulated radio link: True if the message src -> dst arrives.
+        Dropped messages are counted. Delivered ones are counted per directed pair.
+        """
+        if self.rng.random() < self.drop_prob:
+            self.dropped += 1
+            return False
+        self.sent[(src, dst)] += 1
+        return True
+
+        
 def build_graph(
     obs_factors: list[ObservationFactor],
     priors: list[PriorFactor],
