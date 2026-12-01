@@ -396,3 +396,41 @@ def update_means(
 
     return largest_change
 
+def run_gbp(
+    graph: GBPGraph,
+    outer: int = 20,                # max Gauss-Newton steps
+    inner: int = 2000,              # max GBP iterations per step
+    tol: float = 1e-10,             # inner loop break
+    damping: float = 0.0,           # for iterate()
+    step_tol: float = 1e-8,         # outer loop break
+    comm: Comm | None = None,       # Comm
+    history: list | None = None     # [(d,), ...] means
+) -> list[np.ndarray]:
+    """
+    """
+    # history = []
+    for _ in range(outer): # Gauss-Newton-step
+        linearize(graph)
+        
+        for gbp_iteration in range(inner):
+            largest_belief_change = iterate(
+                graph=graph,
+                damping=damping,
+                comm=comm
+            )
+
+            if largest_belief_change < tol:
+                break
+
+        largest_mean_change = update_means(graph)
+
+        if history is not None:
+            history.append(
+                [v.mean.copy() for v in graph.variables]   
+            )
+
+        if largest_mean_change < step_tol:
+            break
+
+
+    return [rover.mean.copy() for rover in graph.variables]
