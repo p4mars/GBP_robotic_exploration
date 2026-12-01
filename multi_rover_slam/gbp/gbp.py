@@ -317,4 +317,61 @@ def update_beliefs(
 
     return largest_change
 
+def send_variable_messages(
+    graph: GBPGraph,
+    comm: Comm | None = None
+) -> None:
+    """
+    Each rover tells each of its factors "my belief, minus what you told me". 
+    Subtracting prevents a factor from hearing its own message echoed back and counting it twice.
+    """
+    for factor_node in graph.factors:
+        i, j = factor_node.i, factor_node.j
+        factor_node.inbox_i = graph.variables[i].belief - factor_node.msg_to_i
 
+        if comm is None or comm.deliver(j, i):
+            factor_node.inbox_j = graph.variables[j].belief - factor_node.msg_to_j
+
+def send_factor_messages(
+    graph: GBPGraph,
+    damping: float = 0.0,
+    comm: Comm | None = None
+) -> None:
+    """
+    Each FactorNode sends Gaussian messages to k using factor_node.msg_to_{k}
+    """
+    for factor_node in graph.factors:           # FactorNode
+
+        if factor_node.inbox_j.Lam.any():       # FactorNode
+            message_gaussian = factor_message(  # Gaussian
+                linear=factor_node.linear,      # Gaussian
+                incoming=factor_node.inbox_j,   # Gaussian
+                to_first=True
+            )
+            factor_node.msg_to_i = damp(
+                new=message_gaussian,           # Gaussian
+                old=factor_node.msg_to_i,       # Gaussian
+                beta=damping                    # float
+            )
+
+        if comm is None or comm.deliver(factor_node.i, factor_node.j):
+            message_gaussian = factor_message(  # Gaussian
+                linear=factor_node.linear,      # Gaussian
+                incoming=factor_node.inbox_i,   # Gaussian
+                to_first=False
+            )
+            factor_node.msg_to_j = damp(
+                new=message_gaussian,           # Gaussian
+                old=factor_node.msg_to_j,       # Gaussian
+                beta=damping                    # float
+            )
+
+def iterate(  
+    graph: GBPGraph,
+    damping: float = 0.0,
+    comm: Comm | None = None
+) -> float:
+    send_variable_messages(graph, comm)
+    send_factor_messages(graph, damping, comm)
+    return update_beliefs(graph)
+    
