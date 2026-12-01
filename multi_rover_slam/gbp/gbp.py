@@ -374,4 +374,25 @@ def iterate(
     send_variable_messages(graph, comm)
     send_factor_messages(graph, damping, comm)
     return update_beliefs(graph)
-    
+
+def update_means(
+    graph:GBPGraph
+) -> float:
+    """
+    Gauss-Newton step:
+    Every rover moves its linearization point by the mean of its belief.
+    """
+    largest_change = 0.0
+    for rover in graph.variables:
+        d = rover.belief.mean()             # (6,) step delta_k
+        new_mean = rover.mean @ exp(d)      # (4,4) right perturbation
+
+        largest_change = max(
+            float((np.abs(d)).max()),
+            largest_change
+            )
+        
+        rover.mean = new_mean
+
+    return largest_change
+
