@@ -11,6 +11,7 @@ from .data import RunData
 from .layers import (
     STYLES,
     FovLayer,
+    GbpLayer,
     HudLayer,
     Layer,
     ObservationLayer,
@@ -25,7 +26,7 @@ from .layers import (
 )
 
 BACKGROUNDS = ("wireframe", "photo", "both")
-OVERLAYS = ("fov", "trails", "slam", "observations", "rovers")
+OVERLAYS = ("fov", "trails", "slam", "gbp", "observations", "rovers")
 
 
 def make_layers(
@@ -33,6 +34,8 @@ def make_layers(
     overlays: tuple[str, ...] | list[str] = ("fov", "trails", "observations", "rovers"),
     *,
     session: str | Path | None = None,
+    gbp: str | Path | None = None,
+    gbp_options: dict | None = None,
     grid_m: float = 0.5,
     trail_s: float = 20.0,
     fov_range_m: float = 4.0,
@@ -45,6 +48,8 @@ def make_layers(
         raise ValueError(f"Unknown overlays {sorted(unknown)}; choose from {OVERLAYS}")
     if "slam" in overlays and session is None:
         raise ValueError("The `slam` overlay needs a SLAM session")
+    if "gbp" in overlays and gbp is None:
+        raise ValueError("The `gbp` overlay needs a GBP result folder (<run>/gbp/<result>)")
     layers: list[Layer] = []
     if background in ("photo", "both"):
         layers.append(PhotoLayer(alpha=1.0 if background == "photo" else 0.6))
@@ -54,11 +59,12 @@ def make_layers(
         "fov": lambda: FovLayer(range_m=fov_range_m),
         "trails": lambda: TrailLayer(trail_s=trail_s),
         "slam": lambda: SlamLayer(session),
+        "gbp": lambda: GbpLayer(gbp, **(gbp_options or {})),
         "observations": ObservationLayer,
         "rovers": RoverLayer,
     }
     layers += [factories[name]() for name in OVERLAYS if name in overlays]
-    layers.append(HudLayer())
+    layers.append(HudLayer(gbp if "gbp" in overlays else None))
     return layers
 
 
@@ -100,17 +106,13 @@ class OverseerFigure:
         self.canvas.draw()
         return np.asarray(self.canvas.buffer_rgba())[..., :3]
 
-    def save(self, frame: int, stem: str | Path, formats: tuple[str, ...] = ("png", "pdf")) -> list[Path]:
-        """Still of ``frame`` as ``<stem>.<fmt>``; PDF keeps lines as vectors."""
+    def save(self, frame: int, stem: str | Path) -> Path:
+        """Still of ``frame`` as ``<stem>.png``."""
         self.update(frame)
-        stem = Path(stem)
-        stem.parent.mkdir(parents=True, exist_ok=True)
-        paths = []
-        for fmt in formats:
-            path = stem.with_name(f"{stem.name}.{fmt}")
-            self.fig.savefig(path, facecolor=self.fig.get_facecolor())
-            paths.append(path)
-        return paths
+        path = Path(stem).with_name(f"{Path(stem).name}.png")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.fig.savefig(path, facecolor=self.fig.get_facecolor())
+        return path
 
 
 class VideoOut:

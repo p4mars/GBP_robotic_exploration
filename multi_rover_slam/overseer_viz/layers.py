@@ -4,8 +4,8 @@ A layer creates its matplotlib artists once in :meth:`Layer.setup` and only chan
 data in :meth:`Layer.update`, so rendering thousands of frames stays cheap. Everything is
 built in world coordinates and projected with the overseer pose of the frame being drawn.
 
-A future GBP layer (beliefs as :func:`.geometry.ground_ellipse`, messages as lines between
-rovers) follows the same pattern.
+:class:`GbpLayer` draws a GBP Phase A result (beliefs as :func:`.geometry.ground_ellipse`,
+sightings used as factors as lines between rovers) with the same pattern.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from .geometry import (
     fov_wedge,
     grid_lines,
     ground_circle,
+    ground_ellipse,
     height_grid,
     offset_segments,
     project,
@@ -340,6 +341,123 @@ class SlamLayer(Layer):
                 Line2D([], [], color=self.ctx.style.loop_closure, linewidth=1.6, label="inter-robot loop closure")]
 
 
+def _skew(x: np.ndarray) -> np.ndarray:
+    return np.array([[0.0, -x[2], x[1]], [x[2], 0.0, -x[0]], [-x[1], x[0], 0.0]])
+
+
+class GbpLayer(Layer):
+    """Result of GBP Phase A (``tools/gbp_phase_a.py single``): one frame per rover from sightings.
+
+    Reads ``<result>/estimate.npz``. Per rover ``j`` (camera stream order, ``labels``):
+    ``frames_r<j>`` frame numbers, ``odom_r<j>`` odometry poses, ``est_r<j>`` / ``init_r<j>`` =
+    final / initial frame times odometry (shared frame = rover 0's odometry frame), plus
+    ``world_from_shared`` (rover 0's true first camera pose: exact, not fitted), ``cov_gbp`` (n, 6, 6)
+    beliefs over the right-perturbation tangent of each frame, ``gn_steps`` and
+    ``factor_frames`` / ``factor_pairs``.
+
+    Draws each rover's final estimated track up to the current time (dotted, filled square head), the
+    2σ position ellipse at the head, and a fading line between the *estimated* observer and target
+    positions whenever an observation became a factor. The number of Gauss-Newton steps is shown by
+    :class:`HudLayer`.
+    """
+
+    zorder = 4.5
+
+    def __init__(self, result_dir: str | Path, *, show_init: bool = False, ellipses: bool = True,
+                 factors: bool = True, n_sigma: float = 2.0, factor_fade_s: float = 1.0):
+        self.result_dir = Path(result_dir)
+        self.show_init, self.ellipses, self.show_factors = show_init, ellipses, factors
+        self.n_sigma, self.factor_fade_s = n_sigma, factor_fade_s
+
+    def setup(self, ax, ctx):
+        super().setup(ax, ctx)
+        npz = np.load(self.result_dir / "estimate.npz")
+        data = ctx.data
+        self.n = int(npz["cov_gbp"].shape[0])
+        labels = [str(s) for s in npz["labels"]] if "labels" in npz else [None] * self.n
+        self.rover = [data.rovers.index(lab.split("__", 1)[0]) if lab else j for j, lab in enumerate(labels)]
+        self.world = npz["world_from_shared"]
+        self.cov = npz["cov_gbp"]
+        self.F = np.array([npz[f"est_r{j}"][0] @ np.linalg.inv(npz[f"odom_r{j}"][0]) for j in range(self.n)])
+        self.frames = [npz[f"frames_r{j}"] for j in range(self.n)]
+        self.odom = [npz[f"odom_r{j}"] for j in range(self.n)]
+        self.poses = [self.world @ npz[f"est_r{j}"] for j in range(self.n)]
+        self.init_pos = [(self.world @ npz[f"init_r{j}"])[:, :3, 3] for j in range(self.n)]
+        self.factor_frames = npz["factor_frames"]
+        self.factor_pairs = npz["factor_pairs"]
+        self.fade_n = max(int(round(self.factor_fade_s * data.fps)), 1)
+
+        self.lines, self.heads, self.init_lines, self.ellipse_lines = [], [], [], []
+        for j in range(self.n):
+            color = ctx.colors[self.rover[j]]
+            (line,) = ax.plot([], [], color=color, linewidth=1.3, linestyle=(0, (1, 1.5)), zorder=self.zorder)
+            (head,) = ax.plot([], [], marker="s", markersize=4.5, color=color, linestyle="none",
+                              zorder=self.zorder + 0.1)
+            (init,) = ax.plot([], [], color=color, linewidth=0.9, alpha=0.35, zorder=self.zorder - 0.1)
+            (ell,) = ax.plot([], [], color=color, linewidth=1.0, alpha=0.9, zorder=self.zorder)
+            self.lines.append(line)
+            self.heads.append(head)
+            self.init_lines.append(init)
+            self.ellipse_lines.append(ell)
+        self.factor_lines = LineCollection([], linewidths=1.0, linestyles=(0, (4, 2)), zorder=self.zorder + 0.2)
+        ax.add_collection(self.factor_lines)
+    def position_cov(self, j: int, k: int) -> np.ndarray:
+        """3×3 world covariance of rover ``j``'s camera position at its ``k``-th frame, from its frame belief."""
+        x = self.odom[j][k, :3, 3]
+        R_F = self.F[j][:3, :3]
+        J = R_F @ np.hstack((-_skew(x), np.eye(3)))  # d(F exp(δ) x)/dδ, δ = (rot, trans)
+        R_w = self.world[:3, :3]
+        return R_w @ J @ self.cov[j] @ J.T @ R_w.T
+
+    def _upto(self, j: int, frame: int) -> int:
+        return int(np.searchsorted(self.frames[j], frame, side="right"))
+
+    def update(self, frame):
+        for j in range(self.n):
+            k = self._upto(j, frame)
+            pos = self.poses[j][:k, :3, 3]
+            uv = self.ctx.project(frame, pos)
+            self.lines[j].set_data(uv[:, 0], uv[:, 1])
+            self.heads[j].set_data(uv[-1:, 0], uv[-1:, 1])
+            if self.show_init:
+                uv0 = self.ctx.project(frame, self.init_pos[j][:k])
+                self.init_lines[j].set_data(uv0[:, 0], uv0[:, 1])
+            if self.ellipses and j and k:  # rover 0 is the gauge: no ellipse
+                cov = self.position_cov(j, k - 1)
+                ring = self.ctx.project(frame, ground_ellipse(pos[-1], cov[:2, :2], self.n_sigma))
+                self.ellipse_lines[j].set_data(ring[:, 0], ring[:, 1])
+            else:
+                self.ellipse_lines[j].set_data([], [])
+        if not self.show_factors:
+            return
+        lo, hi = np.searchsorted(self.factor_frames, (frame - self.fade_n, frame), side="right")
+        segs, colors = [], []
+        for f, (i, j) in zip(self.factor_frames[lo:hi], self.factor_pairs[lo:hi]):
+            ki, kj = self._upto(i, f) - 1, self._upto(j, f) - 1
+            if ki < 0 or kj < 0:
+                continue
+            a, b = self.poses[i][ki, :3, 3], self.poses[j][kj, :3, 3]
+            segs.append(self.ctx.project(frame, np.array([a, b])))
+            colors.append(_with_alpha(to_rgba(self.ctx.style.text), 0.8 * (1.0 - (frame - f) / self.fade_n)))
+        segs = np.array(segs).reshape(-1, 2, 2)
+        keep = np.isfinite(segs).all(axis=(1, 2))
+        self.factor_lines.set_segments(segs[keep])
+        self.factor_lines.set_color([c for c, k in zip(colors, keep) if k])
+
+    def legend(self):
+        c = self.ctx.style.text
+        handles = [Line2D([], [], color=c, linewidth=1.3, linestyle=(0, (1, 1.5)), marker="s", markersize=4.5,
+                          markevery=[-1], label=f"GBP Phase A ({self.result_dir.name})")]
+        if self.ellipses:
+            handles.append(Line2D([], [], color=c, linewidth=1.0, label=f"GBP {self.n_sigma:g}σ position"))
+        if self.show_factors:
+            handles.append(Line2D([], [], color=c, linewidth=1.0, linestyle=(0, (4, 2)), alpha=0.8,
+                                  label=f"sighting used as GBP factor (last {self.factor_fade_s:g} s)"))
+        if self.show_init:
+            handles.append(Line2D([], [], color=c, linewidth=0.9, alpha=0.35, label="GBP initialization"))
+        return handles
+
+
 class RoverLayer(Layer):
     """Footprint circle, heading tick and label of every rover at its ground-truth pose."""
 
@@ -376,17 +494,27 @@ class RoverLayer(Layer):
             label.set_visible(bool(np.isfinite(circle).all()))
 
 
+def gn_steps(result_dir: str | Path) -> int:
+    """Gauss-Newton steps of a GBP result (``estimate.npz``; older results stored the per-step ``history``)."""
+    npz = np.load(Path(result_dir) / "estimate.npz")
+    return int(npz["gn_steps"]) if "gn_steps" in npz else len(npz["history"])
+
+
 class HudLayer(Layer):
-    """Simulation time and frame number in the top-left corner."""
+    """Simulation time and frame number in the top-left corner, plus the GBP Gauss-Newton steps if ``gbp`` is given."""
 
     zorder = 10.0
 
+    def __init__(self, gbp: str | Path | None = None):
+        self.gbp = gbp
+
     def setup(self, ax, ctx):
         super().setup(ax, ctx)
+        self.suffix = f"   GN step {gn_steps(self.gbp)}" if self.gbp is not None else ""
         self.text = ax.text(12, 12, "", color=ctx.style.text, fontsize=10, family="monospace", ha="left", va="top",
                             zorder=self.zorder,
                             bbox=dict(boxstyle="round,pad=0.3", facecolor=ctx.style.background, alpha=0.75,
                                       edgecolor="none"))
 
     def update(self, frame):
-        self.text.set_text(f"t = {self.ctx.data.time_s[frame]:6.1f} s   frame {frame}")
+        self.text.set_text(f"t = {self.ctx.data.time_s[frame]:6.1f} s   frame {frame}{self.suffix}")
