@@ -4,8 +4,8 @@ A layer creates its matplotlib artists once in :meth:`Layer.setup` and only chan
 data in :meth:`Layer.update`, so rendering thousands of frames stays cheap. Everything is
 built in world coordinates and projected with the overseer pose of the frame being drawn.
 
-A future GBP layer (beliefs as :func:`.geometry.ground_ellipse`, messages as lines between
-rovers) follows the same pattern.
+:class:`GbpLayer` draws a GBP Phase A result (beliefs as :func:`.geometry.ground_ellipse`,
+sightings used as factors as lines between rovers) with the same pattern.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from .geometry import (
     fov_wedge,
     grid_lines,
     ground_circle,
+    ground_ellipse,
     height_grid,
     offset_segments,
     project,
@@ -47,7 +48,7 @@ class Style:
 
 
 STYLES = {
-    "light": Style(background="#ffffff", grid="#7d8590", grid_alpha=0.45, rock="#3d434b", text="#1f2328",
+    "light": Style(background="#ffffff", grid="#7d8590", grid_alpha=0.6, rock="#3d434b", text="#1f2328",
                    loop_closure="#d62728"),
     "dark": Style(background="#0d1117", grid="#6e7781", grid_alpha=0.55, rock="#adb5bd", text="#e6edf3",
                   loop_closure="#ff6b6b"),
@@ -146,7 +147,7 @@ class WireframeLayer(Layer):
                 outlines.append(np.column_stack((hull, np.full(len(hull), points[:, 2].max()))))
         self.rocks = _nan_joined(outlines, 3)
         style = ctx.style
-        kw = dict(color=style.grid, alpha=style.grid_alpha, linewidth=0.45, zorder=self.zorder)
+        kw = dict(color=style.grid, alpha=style.grid_alpha, linewidth=0.55, zorder=self.zorder)
         (self.lines_x,) = ax.plot([], [], **kw)
         (self.lines_y,) = ax.plot([], [], **kw)
         (self.rock_lines,) = ax.plot([], [], color=style.rock, linewidth=1.0, zorder=self.zorder + 0.1)
@@ -187,8 +188,8 @@ class FovLayer(Layer):
             uv = self.ctx.project(frame, fov_wedge(pose, data.cam_hfov_rad[i], self.range_m))
             if np.isfinite(uv).all():
                 verts.append(uv)
-                faces.append(_with_alpha(color, 0.07))
-                edges.append(_with_alpha(color, 0.35))
+                faces.append(_with_alpha(color, 0.12))
+                edges.append(_with_alpha(color, 0.5))
         self.patches.set_verts(verts)
         self.patches.set_facecolor(faces)
         self.patches.set_edgecolor(edges)
@@ -276,6 +277,64 @@ class ObservationLayer(Layer):
                 Line2D([], [], color=c, linewidth=0.9, linestyle=(0, (3, 3)), alpha=0.6, label="in FOV, occluded")]
 
 
+class OdometryLayer(Layer):
+    """Non-optimized odometry per rover, anchored at the ground-truth camera pose of its first frame.
+
+    Source: ``odom_r<j>`` of a GBP result if ``gbp`` is given, else ``RobotTrack.odometry`` of a cslam
+    session (anchored the same way by :func:`cslam_bridge.evaluate.anchor_to_first`). Shows where dead
+    reckoning alone would put each camera, next to the SLAM/GBP estimates.
+    """
+
+    zorder = 3.5
+
+    def __init__(self, *, gbp: str | Path | None = None, session: str | Path | None = None):
+        if gbp is None and session is None:
+            raise ValueError("The `odometry` overlay needs a GBP result or a SLAM session")
+        self.gbp = Path(gbp) if gbp is not None else None
+        self.session = Path(session) if session is not None else None
+
+    def setup(self, ax, ctx):
+        super().setup(ax, ctx)
+        data = ctx.data
+        self.tracks = []  # (rover index, times (K,), positions (K, 3))
+        if self.gbp is not None:
+            npz = np.load(self.gbp / "estimate.npz")
+            n = int(npz["cov_gbp"].shape[0])
+            labels = [str(s) for s in npz["labels"]] if "labels" in npz else [None] * n
+            for j, lab in enumerate(labels):
+                rover = data.rovers.index(lab.split("__", 1)[0]) if lab else j
+                frames, odom = np.asarray(npz[f"frames_r{j}"], dtype=int), npz[f"odom_r{j}"]
+                if not len(frames) or not np.isfinite(data.cam_pose[frames[0], rover]).all():
+                    continue
+                anchored = data.cam_pose[frames[0], rover] @ np.linalg.inv(odom[0]) @ odom
+                self.tracks.append((rover, data.time_s[frames], anchored[:, :3, 3]))
+        else:
+            from cslam_bridge import session as sessions
+            from cslam_bridge.evaluate import evaluate
+
+            result = evaluate(data.cameras, sessions.logs_dir(self.session), sessions.bags_dir(self.session))
+            rover_of = {i: data.rovers.index(cam.label.split("__", 1)[0]) for i, cam in enumerate(data.cameras)}
+            for track in result.tracks:
+                if track.merged and len(track.odometry):
+                    times = np.array([time_of_stamp(result.stamps[k]) for k in track.keys])
+                    order = np.argsort(times, kind="stable")
+                    self.tracks.append((rover_of[track.robot_id], times[order], track.odometry[order]))
+        self.lines = [ax.plot([], [], color=ctx.colors[rover], linewidth=0.9, alpha=0.45, zorder=self.zorder)[0]
+                      for rover, _, _ in self.tracks]
+
+    def update(self, frame):
+        t = self.ctx.data.time_s[frame]
+        for (_, times, positions), line in zip(self.tracks, self.lines):
+            uv = self.ctx.project(frame, positions[: int(np.searchsorted(times, t, side="right"))])
+            line.set_data(uv[:, 0], uv[:, 1])
+
+    def legend(self):
+        if not self.tracks:
+            return []
+        return [Line2D([], [], color=self.ctx.style.text, linewidth=0.9, alpha=0.45,
+                       label="odometry only (not optimized)")]
+
+
 class SlamLayer(Layer):
     """Keyframe positions of a cslam session, each shown from its stamp on, plus inter-robot loop closures.
 
@@ -310,7 +369,9 @@ class SlamLayer(Layer):
                     for a, b in result.loop_closures if a in position_of and b in position_of]
         closures.sort(key=lambda c: c[0])
         self.lc_times = np.array([c[0] for c in closures])
-        self.lc_points = np.array([(c[1], c[2]) for c in closures]).reshape(-1, 2, 3)
+        # Loop closures only pass at a few cm baseline, so a segment between the keyframes is invisible:
+        # mark each at the midpoint of its two keyframe estimates instead.
+        self.lc_points = np.array([0.5 * (c[1] + c[2]) for c in closures]).reshape(-1, 3)
 
         self.lines, self.heads = [], []
         for rover, _, _ in self.tracks:
@@ -320,8 +381,11 @@ class SlamLayer(Layer):
                               markeredgewidth=1.3, linestyle="none", zorder=self.zorder + 0.1)
             self.lines.append(line)
             self.heads.append(head)
-        self.closures = LineCollection([], colors=[ctx.style.loop_closure], linewidths=1.6, zorder=self.zorder + 0.2)
-        ax.add_collection(self.closures)
+        (self.closures,) = ax.plot([], [], **self._lc_marker(), zorder=self.zorder + 0.2)
+
+    def _lc_marker(self) -> dict:
+        return dict(marker="o", markersize=9, markerfacecolor="none", markeredgecolor=self.ctx.style.loop_closure,
+                    markeredgewidth=1.6, linestyle="none")
 
     def update(self, frame):
         t = self.ctx.data.time_s[frame]
@@ -330,14 +394,162 @@ class SlamLayer(Layer):
             line.set_data(uv[:, 0], uv[:, 1])
             head.set_data(uv[-1:, 0], uv[-1:, 1])
         n = int(np.searchsorted(self.lc_times, t, side="right"))
-        segs = self.ctx.project(frame, self.lc_points[:n])
-        self.closures.set_segments(segs[np.isfinite(segs).all(axis=(1, 2))])
+        uv = self.ctx.project(frame, self.lc_points[:n])
+        self.closures.set_data(uv[:, 0], uv[:, 1])
 
     def legend(self):
         c = self.ctx.style.text
-        return [Line2D([], [], color=c, linewidth=1.1, linestyle=(0, (4, 2)), marker="o", markerfacecolor="none",
-                       markevery=[-1], label=f"SLAM keyframes ({self.session.name})"),
-                Line2D([], [], color=self.ctx.style.loop_closure, linewidth=1.6, label="inter-robot loop closure")]
+        handles = [Line2D([], [], color=c, linewidth=1.1, linestyle=(0, (4, 2)), marker="o", markerfacecolor="none",
+                          markevery=[-1], label=f"SLAM keyframes ({self.session.name})")]
+        if len(self.lc_times):
+            handles.append(Line2D([], [], **self._lc_marker(),
+                                  label=f"inter-robot loop closure ({len(self.lc_times)})"))
+        return handles
+
+
+def _skew(x: np.ndarray) -> np.ndarray:
+    return np.array([[0.0, -x[2], x[1]], [x[2], 0.0, -x[0]], [-x[1], x[0], 0.0]])
+
+
+class GbpLayer(Layer):
+    """Result of GBP Phase A (``tools/gbp_phase_a.py single``): one frame per rover from sightings.
+
+    Reads ``<result>/estimate.npz``. Per rover ``j`` (camera stream order, ``labels``):
+    ``frames_r<j>`` frame numbers, ``odom_r<j>`` odometry poses, ``est_r<j>`` / ``init_r<j>`` =
+    final / initial frame times odometry (shared frame = rover 0's odometry frame), plus
+    ``world_from_shared`` (rover 0's true first camera pose: exact, not fitted), ``cov_gbp`` (n, 6, 6)
+    beliefs over the right-perturbation tangent of each frame, ``gn_steps`` and
+    ``factor_frames`` / ``factor_pairs``.
+
+    Draws each rover's final estimated track up to the current time (dotted, filled square head), the
+    2σ position ellipse at the head, and the factor graph: a thin edge between the current estimated
+    positions of every rover pair that has a factor so far, flashing in the sender's (observer's) colour
+    for ``flash_s`` whenever an observation of that pair becomes a factor. Factors appear only as often
+    as ``gbp_phase_a.py --every-s`` sampled them. The number of Gauss-Newton steps is shown by
+    :class:`HudLayer`.
+    """
+
+    zorder = 4.5
+
+    def __init__(self, result_dir: str | Path, *, show_init: bool = False, ellipses: bool = True,
+                 factors: bool = True, n_sigma: float = 2.0, flash_s: float = 0.4):
+        self.result_dir = Path(result_dir)
+        self.show_init, self.ellipses, self.show_factors = show_init, ellipses, factors
+        self.n_sigma, self.flash_s = n_sigma, flash_s
+
+    def setup(self, ax, ctx):
+        super().setup(ax, ctx)
+        npz = np.load(self.result_dir / "estimate.npz")
+        data = ctx.data
+        self.n = int(npz["cov_gbp"].shape[0])
+        labels = [str(s) for s in npz["labels"]] if "labels" in npz else [None] * self.n
+        self.rover = [data.rovers.index(lab.split("__", 1)[0]) if lab else j for j, lab in enumerate(labels)]
+        self.world = npz["world_from_shared"]
+        self.cov = npz["cov_gbp"]
+        self.F = np.array([npz[f"est_r{j}"][0] @ np.linalg.inv(npz[f"odom_r{j}"][0]) for j in range(self.n)])
+        self.frames = [npz[f"frames_r{j}"] for j in range(self.n)]
+        self.odom = [npz[f"odom_r{j}"] for j in range(self.n)]
+        self.poses = [self.world @ npz[f"est_r{j}"] for j in range(self.n)]
+        self.init_pos = [(self.world @ npz[f"init_r{j}"])[:, :3, 3] for j in range(self.n)]
+        order = np.argsort(npz["factor_frames"], kind="stable")
+        self.factor_frames = np.asarray(npz["factor_frames"], dtype=int)[order]
+        self.factor_pairs = np.asarray(npz["factor_pairs"], dtype=int).reshape(-1, 2)[order]
+        self.flash_n = max(int(round(self.flash_s * data.fps)), 1)
+        # Graph edges: one per unordered rover pair, from its first factor on.
+        first: dict[tuple[int, int], int] = {}
+        for f, (i, j) in zip(self.factor_frames, self.factor_pairs):
+            first.setdefault((min(i, j), max(i, j)), int(f))
+        edges = sorted(first.items(), key=lambda e: e[1])
+        self.edge_frames = np.array([f for _, f in edges], dtype=int)
+        self.edge_pairs = np.array([p for p, _ in edges], dtype=int).reshape(-1, 2)
+
+        self.lines, self.heads, self.init_lines, self.ellipse_lines = [], [], [], []
+        for j in range(self.n):
+            color = ctx.colors[self.rover[j]]
+            (line,) = ax.plot([], [], color=color, linewidth=1.3, linestyle=(0, (1, 1.5)), zorder=self.zorder)
+            (head,) = ax.plot([], [], marker="s", markersize=4.5, color=color, linestyle="none",
+                              zorder=self.zorder + 0.1)
+            (init,) = ax.plot([], [], color=color, linewidth=0.9, alpha=0.35, zorder=self.zorder - 0.1)
+            (ell,) = ax.plot([], [], color=color, linewidth=1.0, alpha=0.9, zorder=self.zorder)
+            self.lines.append(line)
+            self.heads.append(head)
+            self.init_lines.append(init)
+            self.ellipse_lines.append(ell)
+        self.graph_lines = LineCollection([], colors=[_with_alpha(to_rgba(ctx.style.text), 0.2)], linewidths=0.8,
+                                          linestyles=(0, (4, 3)),
+                                          zorder=self.zorder + 0.15)
+        self.flash_lines = LineCollection([], linewidths=2.2, capstyle="round", zorder=self.zorder + 0.2)
+        ax.add_collection(self.graph_lines)
+        ax.add_collection(self.flash_lines)
+    def position_cov(self, j: int, k: int) -> np.ndarray:
+        """3×3 world covariance of rover ``j``'s camera position at its ``k``-th frame, from its frame belief."""
+        x = self.odom[j][k, :3, 3]
+        R_F = self.F[j][:3, :3]
+        J = R_F @ np.hstack((-_skew(x), np.eye(3)))  # d(F exp(δ) x)/dδ, δ = (rot, trans)
+        R_w = self.world[:3, :3]
+        return R_w @ J @ self.cov[j] @ J.T @ R_w.T
+
+    def _upto(self, j: int, frame: int) -> int:
+        return int(np.searchsorted(self.frames[j], frame, side="right"))
+
+    def update(self, frame):
+        for j in range(self.n):
+            k = self._upto(j, frame)
+            pos = self.poses[j][:k, :3, 3]
+            uv = self.ctx.project(frame, pos)
+            self.lines[j].set_data(uv[:, 0], uv[:, 1])
+            self.heads[j].set_data(uv[-1:, 0], uv[-1:, 1])
+            if self.show_init:
+                uv0 = self.ctx.project(frame, self.init_pos[j][:k])
+                self.init_lines[j].set_data(uv0[:, 0], uv0[:, 1])
+            if self.ellipses and j and k:  # rover 0 is the gauge: no ellipse
+                cov = self.position_cov(j, k - 1)
+                ring = self.ctx.project(frame, ground_ellipse(pos[-1], cov[:2, :2], self.n_sigma))
+                self.ellipse_lines[j].set_data(ring[:, 0], ring[:, 1])
+            else:
+                self.ellipse_lines[j].set_data([], [])
+        if not self.show_factors:
+            return
+        # Each variable is a whole rover frame, so a factor joins the rovers' *current* estimated positions.
+        heads_uv = {}
+        for j in range(self.n):
+            k = self._upto(j, frame)
+            if k:
+                heads_uv[j] = self.ctx.project(frame, self.poses[j][k - 1, :3, 3])
+
+        def segments(pairs):
+            segs, keep = [], []
+            for i, j in pairs:
+                ok = i in heads_uv and j in heads_uv
+                segs.append(np.array([heads_uv[i], heads_uv[j]]) if ok else np.full((2, 2), np.nan))
+                keep.append(ok)
+            segs = np.array(segs).reshape(-1, 2, 2)
+            return segs, np.asarray(keep, dtype=bool) & np.isfinite(segs).all(axis=(1, 2))
+
+        n_edges = int(np.searchsorted(self.edge_frames, frame, side="right"))
+        segs, keep = segments(self.edge_pairs[:n_edges])
+        self.graph_lines.set_segments(segs[keep])
+
+        lo, hi = np.searchsorted(self.factor_frames, (frame - self.flash_n, frame), side="right")
+        segs, keep = segments(self.factor_pairs[lo:hi])
+        senders = self.factor_pairs[lo:hi, 0]  # the observer: its sighting created the factor
+        alpha = 1.0 - (frame - self.factor_frames[lo:hi]) / self.flash_n
+        colors = [_with_alpha(self.ctx.colors[self.rover[s]], a) for s, a in zip(senders, alpha)]
+        self.flash_lines.set_segments(segs[keep])
+        self.flash_lines.set_color([c for c, k in zip(colors, keep) if k])
+
+    def legend(self):
+        c = self.ctx.style.text
+        handles = [Line2D([], [], color=c, linewidth=1.3, linestyle=(0, (1, 1.5)), marker="s", markersize=4.5,
+                          markevery=[-1], label=f"GBP Phase A ({self.result_dir.name})")]
+        if self.ellipses:
+            handles.append(Line2D([], [], color=c, linewidth=1.0, label=f"GBP {self.n_sigma:g}σ position"))
+        if self.show_factors and len(self.factor_frames):
+            handles.append(Line2D([], [], color=c, linewidth=0.8, alpha=0.3, linestyle=(0, (4, 3)), label="GBP factor graph"))
+            handles.append(Line2D([], [], color=c, linewidth=2.2, label="factor update (sender colour)"))
+        if self.show_init:
+            handles.append(Line2D([], [], color=c, linewidth=0.9, alpha=0.35, label="GBP initialization"))
+        return handles
 
 
 class RoverLayer(Layer):
@@ -376,17 +588,27 @@ class RoverLayer(Layer):
             label.set_visible(bool(np.isfinite(circle).all()))
 
 
+def gn_steps(result_dir: str | Path) -> int:
+    """Gauss-Newton steps of a GBP result (``estimate.npz``; older results stored the per-step ``history``)."""
+    npz = np.load(Path(result_dir) / "estimate.npz")
+    return int(npz["gn_steps"]) if "gn_steps" in npz else len(npz["history"])
+
+
 class HudLayer(Layer):
-    """Simulation time and frame number in the top-left corner."""
+    """Simulation time and frame number in the top-left corner, plus the GBP Gauss-Newton steps if ``gbp`` is given."""
 
     zorder = 10.0
 
+    def __init__(self, gbp: str | Path | None = None):
+        self.gbp = gbp
+
     def setup(self, ax, ctx):
         super().setup(ax, ctx)
+        self.suffix = f"   GN step {gn_steps(self.gbp)}" if self.gbp is not None else ""
         self.text = ax.text(12, 12, "", color=ctx.style.text, fontsize=10, family="monospace", ha="left", va="top",
                             zorder=self.zorder,
                             bbox=dict(boxstyle="round,pad=0.3", facecolor=ctx.style.background, alpha=0.75,
                                       edgecolor="none"))
 
     def update(self, frame):
-        self.text.set_text(f"t = {self.ctx.data.time_s[frame]:6.1f} s   frame {frame}")
+        self.text.set_text(f"t = {self.ctx.data.time_s[frame]:6.1f} s   frame {frame}{self.suffix}")

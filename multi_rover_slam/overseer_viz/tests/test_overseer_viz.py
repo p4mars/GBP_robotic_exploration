@@ -167,8 +167,8 @@ def test_run_data_and_render(tmp_path):
     image = figure.draw(3)
     assert image.shape == (480, 640, 3)
     assert (image < 250).any()  # something was drawn on the white background
-    paths = figure.save(2, tmp_path / "still")
-    assert all(p.stat().st_size > 0 for p in paths)
+    path = figure.save(2, tmp_path / "still")
+    assert path.suffix == ".png" and path.stat().st_size > 0
     with pytest.raises(ValueError, match="session"):
         make_layers("wireframe", ("slam",))
 
@@ -180,3 +180,95 @@ def test_missing_terrain_names_the_export_command(tmp_path):
     (run / TERRAIN_FILE).unlink()
     with pytest.raises(FileNotFoundError, match="--snapshot-only"):
         RunData.load(run).require_terrain()
+
+
+def _write_gbp_result(root: Path, n_frames: int = 4, sigma: float = 0.1) -> Path:
+    """Minimal ``estimate.npz`` of ``tools/gbp_phase_a.py``: rover 1 driving along x, frames = identity."""
+    out = root / "gbp" / "result"
+    out.mkdir(parents=True)
+    arrays = {"world_from_shared": np.eye(4), "labels": np.array(["rover_0__front", "rover_1__front"]),
+              "cov_gbp": np.stack([np.eye(6) * 1e-8, np.eye(6) * sigma**2]),
+              "gn_steps": 3,
+              "factor_frames": np.array([1, 2]), "factor_pairs": np.array([[0, 1], [0, 1]])}
+    for j in range(2):
+        odom = np.stack([np.eye(4)] * n_frames)
+        odom[:, 0, 3] = 0.1 * np.arange(n_frames)
+        odom[:, 1, 3] = 2.0 * j
+        arrays |= {f"frames_r{j}": np.arange(n_frames), f"odom_r{j}": odom, f"est_r{j}": odom, f"init_r{j}": odom}
+    np.savez(out / "estimate.npz", **arrays)
+    return out
+
+
+def test_gbp_layer(tmp_path):
+    pytest.importorskip("matplotlib")
+    from overseer_viz import OverseerFigure, RunData, make_layers
+    from overseer_viz.layers import GbpLayer
+
+    data = RunData.load(_write_run(tmp_path))
+    result = _write_gbp_result(tmp_path)
+    layers = make_layers("wireframe", ("gbp", "rovers"), gbp=result, gbp_options={"show_init": True})
+    figure = OverseerFigure(data, layers)
+    gbp = next(layer for layer in layers if isinstance(layer, GbpLayer))
+    figure.draw(2)
+    x, y = gbp.lines[1].get_data()
+    assert len(x) == 3 and np.isfinite(x).all() and np.isfinite(y).all()  # frames 0..2 revealed
+    assert len(gbp.graph_lines.get_segments()) == 1  # one rover pair in the graph
+    assert len(gbp.flash_lines.get_segments()) == 2  # factors at frames 1 and 2, both still flashing
+    np.testing.assert_allclose(gbp.flash_lines.get_colors()[1][:3], gbp.ctx.colors[0][:3])  # sender = observer r0
+    gbp.flash_n = 1  # the synthetic run has only 4 frames
+    figure.draw(3)
+    assert len(gbp.flash_lines.get_segments()) == 0 and len(gbp.graph_lines.get_segments()) == 1
+    assert any(h.get_label() == "GBP factor graph" for h in gbp.legend())
+    assert len(gbp.ellipse_lines[0].get_data()[0]) == 0  # rover 0 is the gauge: no ellipse
+    # Point x = (0, 2, 0) in rover 1's odometry frame, isotropic σ² = 0.01 on (rot, trans):
+    # translation gives σ² I, rotation adds σ² [x]× [x]×ᵀ = σ² diag(4, 0, 4) (lever arm).
+    np.testing.assert_allclose(gbp.position_cov(1, 0), np.diag([0.05, 0.01, 0.05]), atol=1e-12)
+    hud = layers[-1]
+    assert hud.text.get_text().endswith("frame 3   GN step 3")
+    assert len(figure.ax.get_legend().get_texts()) == 2  # rover colour legend: r0, r1
+    assert len([a for a in figure.ax.artists if a.__class__.__name__ == "Legend"]) == 1  # the layer legend
+
+
+def test_odometry_layer_anchors_at_ground_truth(tmp_path):
+    pytest.importorskip("matplotlib")
+    from overseer_viz import OverseerFigure, RunData, make_layers
+    from overseer_viz.layers import OdometryLayer
+
+    data = RunData.load(_write_run(tmp_path))
+    layers = make_layers("wireframe", ("odometry",), gbp=_write_gbp_result(tmp_path))
+    OverseerFigure(data, layers).draw(2)
+    odo = next(layer for layer in layers if isinstance(layer, OdometryLayer))
+    rover, _, positions = odo.tracks[1]
+    np.testing.assert_allclose(positions[0], data.cam_pose[0, rover][:3, 3])  # starts at the GT camera
+    # Odometry increments (0.2 m along the first camera's x) are kept, rotated into the world by the GT camera.
+    np.testing.assert_allclose(positions[2] - positions[0], data.cam_pose[0, rover][:3, :3] @ (0.2, 0.0, 0.0),
+                               atol=1e-12)
+    assert len(odo.lines[1].get_data()[0]) == 3  # frames 0..2 revealed
+    with pytest.raises(ValueError, match="odometry"):
+        make_layers("wireframe", ("odometry",))
+    with pytest.raises(ValueError, match="gbp"):
+        make_layers("wireframe", ("gbp",))
+
+
+def test_legends_skip_absent_factors_and_loop_closures(tmp_path):
+    pytest.importorskip("matplotlib")
+    from overseer_viz import OverseerFigure, RunData, make_layers
+    from overseer_viz.layers import STYLES, GbpLayer, SlamLayer, ViewContext
+
+    data = RunData.load(_write_run(tmp_path))
+    result = _write_gbp_result(tmp_path)
+    npz = dict(np.load(result / "estimate.npz"))
+    npz |= {"factor_frames": np.zeros(0, dtype=int), "factor_pairs": np.zeros((0, 2), dtype=int)}
+    np.savez(result / "estimate.npz", **npz)
+    layers = make_layers("wireframe", ("gbp",), gbp=result)
+    OverseerFigure(data, layers).draw(2)
+    gbp = next(layer for layer in layers if isinstance(layer, GbpLayer))
+    assert not any("factor" in h.get_label() for h in gbp.legend())
+
+    slam = SlamLayer(tmp_path / "session")  # legend only; no cslam logs needed
+    slam.ctx = ViewContext(data, STYLES["light"], [])
+    slam.lc_times = np.zeros(0)
+    assert not any("loop closure" in h.get_label() for h in slam.legend())
+    slam.lc_times = np.array([1.0, 2.0])
+    lc = [h for h in slam.legend() if "loop closure" in h.get_label()]
+    assert lc[0].get_label().endswith("(2)") and lc[0].get_marker() == "o" and lc[0].get_linestyle() == "None"
