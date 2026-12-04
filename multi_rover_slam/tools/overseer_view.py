@@ -10,6 +10,8 @@ Usage (from the repo root):
     python3 multi_rover_slam/tools/overseer_view.py <run> --frames 100:300:2 --style dark
     python3 multi_rover_slam/tools/overseer_view.py <run> --stills 0 200 --background both # PNG stills, alignment check
     python3 multi_rover_slam/tools/overseer_view.py <run> --gbp <run>/gbp/latest --stills 700     # + GBP Phase A result
+    python3 multi_rover_slam/tools/overseer_view.py <run> --session <run>/slam/<s> --gbp <run>/gbp/<r> --layers fov,odometry,slam,gbp,rovers
+                                                                                  # GBP vs SLAM in one video
 
 Outputs: <run>/viz/overseer[_<session>][_<gbp>].mp4 and <run>/viz/overseer[_<session>][_<gbp>]_frame_<n>.png
 """
@@ -49,12 +51,14 @@ def main() -> None:
     parser.add_argument("--stills", type=int, nargs="+", default=[], help="frames to save as PNG")
     parser.add_argument("--layers", default=None,
                         help=f"comma-separated overlays from {','.join(OVERLAYS)} "
-                             "(default: all; slam only with --session, gbp only with --gbp)")
+                             "(default: all; slam only with --session, gbp only with --gbp, odometry with either)")
     parser.add_argument("--background", choices=BACKGROUNDS, default="wireframe",
                         help="both = wireframe over the faded rendered image (alignment check)")
     parser.add_argument("--grid-m", type=float, default=0.5, help="wireframe cell size [m]")
     parser.add_argument("--trail-s", type=float, default=20.0, help="ground-truth trail length [s]")
     parser.add_argument("--fov-range-m", type=float, default=4.0, help="drawn camera FOV range [m]")
+    parser.add_argument("--photo-alpha", type=float, default=0.75,
+                        help="opacity of the rendered image under the grid with --background both")
     parser.add_argument("--speed", type=float, default=1.0, help="playback speed relative to simulation time")
     parser.add_argument("--style", choices=sorted(STYLES), default="light")
     parser.add_argument("--no-legend", action="store_true")
@@ -64,7 +68,8 @@ def main() -> None:
     session = sessions.resolve_session(args.session) if args.session else None
     gbp = args.gbp.resolve() if args.gbp else None
     if args.layers is None:
-        overlays = [o for o in OVERLAYS if (o != "slam" or session is not None) and (o != "gbp" or gbp is not None)]
+        overlays = [o for o in OVERLAYS if (o != "slam" or session is not None) and (o != "gbp" or gbp is not None)
+                    and (o != "odometry" or gbp is not None or session is not None)]
     else:
         overlays = [o.strip() for o in args.layers.split(",") if o.strip()]
 
@@ -72,13 +77,13 @@ def main() -> None:
     data = RunData.load(args.run)
     layers = make_layers(args.background, overlays, session=session, gbp=gbp,
                          gbp_options={"show_init": args.gbp_init}, grid_m=args.grid_m, trail_s=args.trail_s,
-                         fov_range_m=args.fov_range_m)
+                         fov_range_m=args.fov_range_m, photo_alpha=args.photo_alpha)
     figure = OverseerFigure(data, layers, args.style, legend=not args.no_legend)
 
     name = "overseer" + (f"_{session.name}" if session is not None else "") + (f"_{gbp.name}" if gbp is not None else "")
     video = args.out or data.run_dir / "viz" / f"{name}.mp4"
     for frame in args.stills:
-        print(f"wrote {figure.save(frame, video.with_name(f'{video.stem}_frame_{frame:06d}'))}"
+        print(f"wrote {figure.save(frame, video.with_name(f'{video.stem}_frame_{frame:06d}'))}")
 
     if args.frames is None and args.stills:
         return
