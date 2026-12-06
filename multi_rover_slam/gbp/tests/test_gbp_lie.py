@@ -1,4 +1,8 @@
-"""Tests for gbp/lie.py: SE(3) helpers exp, log, inv."""
+"""Tests for gbp/lie.py: SE(3) helpers exp, log, inv, and (C1.2) hat, adjoint.
+
+hat / adjoint are reached through the module (``L.hat``), so the older tests run while they are still missing.
+Run C1.2 only:  cd multi_rover_slam && python3 -m pytest gbp/tests/test_gbp_lie.py -q -k "hat or adjoint"
+"""
 
 import sys
 from pathlib import Path
@@ -8,6 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # multi_rover_slam/
 
+from gbp import lie as L  # noqa: E402
 from gbp.lie import exp, inv, log  # noqa: E402
 
 RNG = np.random.default_rng(0)
@@ -75,3 +80,28 @@ def test_log_of_difference_is_zero_for_equal_poses():
     """The pattern used by PriorFactor: log(inv(A) @ B) measures how far B is from A."""
     A = random_pose()
     np.testing.assert_allclose(log(inv(A) @ A), np.zeros(6), atol=1e-9)
+
+
+# ---------------------------------------------------------------- C1.2: hat, adjoint
+
+def test_hat_is_cross_product():
+    """hat(a) @ b == a × b. A sign error here silently breaks every adjoint built from it."""
+    for _ in range(20):
+        a, b = RNG.normal(size=3), RNG.normal(size=3)
+        np.testing.assert_allclose(L.hat(a) @ b, np.cross(a, b), atol=1e-12)
+
+
+def test_adjoint_moves_perturbation_across_pose():
+    """T exp(ξ) T⁻¹ ≈ exp(Ad_T ξ) to first order, with our exp and [rot, trans] order.
+
+    This is the identity the odometry covariance is built on; it also pins the block layout
+    [[R, 0], [hat(t) R, R]].
+    """
+    for _ in range(20):
+        T = random_pose()
+        xi = RNG.normal(size=6) * 1e-6
+        Ad = L.adjoint(T)
+        assert Ad.shape == (6, 6)
+        # |ξ| ~ 1e-6, so second-order terms are ~1e-11 (|t| ≤ 10 m in random_pose)
+        np.testing.assert_allclose(log(T @ exp(xi) @ inv(T)), Ad @ xi, rtol=1e-4, atol=1e-10)
+

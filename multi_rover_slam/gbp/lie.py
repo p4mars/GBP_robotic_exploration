@@ -42,4 +42,38 @@ def inv(T: np.ndarray) -> np.ndarray:
     Ti[:3, 3] = -T[:3, :3].T @ T[:3, 3]
     return Ti
 
-    
+def hat(w: np.ndarray) -> np.ndarray:
+    """
+    Skew-symmetric matrix of a 3-vector: hat(w) @ b == np.cross(w, b).
+
+    w:      (3,) any 3-vector
+    return: (3,3) [[0, -w2, w1], [w2, 0, -w0], [-w1, w0, 0]]
+    """
+    skew = [
+        [ 0,    -w[2],  w[1]],
+        [ w[2], 0,      -w[0]],
+        [-w[1], w[0],   0 ]
+    ]
+    return np.array(skew)
+
+
+def adjoint(T: np.ndarray) -> np.ndarray:
+    """
+    Adjoint of a rigid transform for 6-vectors ordered [rot, trans] (same order as exp / log).
+
+    Moves a small perturbation from one side of T to the other:
+        T @ exp(xi) == exp(adjoint(T) @ xi) @ T          (first order)
+        exp(xi) @ T == T @ exp(adjoint(inv(T)) @ xi)
+    Layout: [[R, 0], [hat(t) @ R, R]]. Correct to first order for our exp, which is not the exact
+    SE(3) exponential but agrees with it to first order.
+
+    T:      (4,4) rigid transform
+    return: (6,6)
+    """
+    R = T[:3, :3]
+    t = T[:3, 3]
+    Ad_T = [
+        [ R,          np.zeros((3, 3)) ],
+        [ hat(t) @ R, R                ]
+    ]
+    return np.block(Ad_T)   # assembles the 3x3 blocks into one (6,6); np.array would give (2,2,3,3)
