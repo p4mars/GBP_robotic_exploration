@@ -94,9 +94,9 @@ class ObservationFactor:
         J =  self.jacobian(F_i, F_j, eps)
 
         return (
-            -J.T @ W @ r0,  # (6,) lambda
-            J.T @ W @ J     # (6,6) eta
-            )
+            -J.T @ W @ r0,  # (12,) eta      (PriorFactor: (6,))
+            J.T @ W @ J     # (12,12) Lam    (PriorFactor: (6,6))
+        )
 
 
 @dataclass
@@ -119,8 +119,8 @@ class PriorFactor:
         J = np.eye(6)   # approximation J≈I for small errors
 
         return (
-            -J.T @ W @ r0,  # (6,) lambda
-            J.T @ W @ J     # (6,6) eta
+            -J.T @ W @ r0,  # (12,) eta      (PriorFactor: (6,))
+            J.T @ W @ J     # (12,12) Lam    (PriorFactor: (6,6))
             )
 
 def build_factors(
