@@ -22,10 +22,10 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .data import Observation, keyframe_step  # noqa: F401  (keyframe_step re-exported: grid and observation filter share it)
+from .data import Observation, keyframe_step
 from .factors import ObservationFactor, OdometryFactor, PriorFactor, odometry_covariance
-from .gbp import Gaussian
-from .lie import inv
+from .gbp import Comm, Gaussian, damp, factor_message
+from .lie import exp, inv
 
 
 def keyframe_grid(
@@ -362,3 +362,170 @@ def linearize(
         fn.inbox_b = Gaussian.zeros(6)
         fn.msg_to_a = Gaussian.zeros(6)
         fn.msg_to_b = Gaussian.zeros(6)
+
+
+# ====================================================================== Step 5: GBP on the pose graph
+
+def is_informative(
+    g: Gaussian                 # a 6-D belief (or message)
+    ) -> bool:
+    """
+    True if g's precision is positive definite, so g.mean() and g.cov() are safe.
+    Cholesky succeeds exactly for symmetric positive definite matrices, so zero, rank-deficient and
+    slightly indefinite (round-off) precisions are all rejected. matrix_rank would accept round-off
+    noise as "rank 6", because its tolerance is relative to the largest singular value.
+    """
+    try:
+        np.linalg.cholesky(g.Lam)
+    except np.linalg.LinAlgError:
+        return False
+    return True
+
+
+def crosses_link(
+    graph: PoseGraph,
+    fn: PairFactor
+    ) -> bool:
+    """
+    True if the node's two variables belong to different rovers, so its messages use the radio.
+    Decided by rover, not by fn.kind: in C2, intra-robot loop closures are non-odometry nodes on one rover.
+    """
+    return graph.variables[fn.a].rover != graph.variables[fn.b].rover
+
+
+def message_to(
+    fn: PairFactor,
+    v_id: int                   # variable index, fn.a or fn.b
+    ) -> Gaussian:              # the 6-D message this node currently sends to v_id
+    """
+    msg_to_a or msg_to_b, whichever goes to v_id. Raises if v_id is not one of the node's variables.
+    """
+    if v_id == fn.a:
+        return fn.msg_to_a
+    if v_id == fn.b:
+        return fn.msg_to_b
+    raise ValueError(f"variable {v_id} is not connected to this node (a={fn.a}, b={fn.b})")
+
+
+def send_variable_messages(
+    graph: PoseGraph,
+    comm: Comm | None = None
+    ) -> None:
+    """
+    Every node receives, from each of its two variables, "my belief minus what you told me".
+    """
+    V = graph.variables
+    for fn in graph.factors:
+        rover_a, rover_b = V[fn.a].rover, V[fn.b].rover
+        fn.inbox_a = V[fn.a].belief - fn.msg_to_a       # always local (a owns the node)
+        if not crosses_link(graph, fn)  or  comm is None  or  comm.deliver(src=rover_b, dst=rover_a):
+            fn.inbox_b = V[fn.b].belief - fn.msg_to_b   # b → a over the link
+                                                        # dropped: inbox_b keeps its old value 
+                                                        # (a stale message, GBP tolerates that)
+
+def send_factor_messages(
+    graph: PoseGraph,
+    damping: float = 0.0,
+    comm: Comm | None = None
+    ) -> None:
+    """
+    Every node sends each of its variables a 6-D message: its own 12-D Gaussian plus what the
+    other variable told it, with the other variable integrated out.
+    """
+    V = graph.variables
+    for fn in graph.factors:
+        rover_a, rover_b = V[fn.a].rover, V[fn.b].rover
+
+        # to a: needs b's information; computed on rover a, stays there
+        if fn.inbox_b.Lam.any():
+            new = factor_message(fn.linear, incoming=fn.inbox_b, to_first=True) # Gaussian
+            fn.msg_to_a = damp(new, old=fn.msg_to_a, beta=damping)
+
+        # to b: needs a's information; computed on rover a, sent a → b
+        if fn.inbox_a.Lam.any():
+            if not crosses_link(graph, fn)  or  comm is None  or  comm.deliver(src=rover_a, dst=rover_b):
+                new = factor_message(fn.linear, incoming=fn.inbox_a, to_first=False) # Gaussian
+                fn.msg_to_b = damp(new, old=fn.msg_to_b, beta=damping)
+
+
+def update_beliefs(
+    graph: PoseGraph
+    ) -> float:
+    """
+    belief_v = prior_v + Σ messages to v. Returns the largest change of a belief mean, or inf while
+    any belief is not yet informative (the inner loop must not stop then).
+    """
+    largest = 0.0
+    for v_id, v in enumerate(graph.variables):
+        new = v.prior.copy()
+        for fid in v.factor_ids:
+            new = new + message_to(graph.factors[fid], v_id)
+
+        if not is_informative(new):
+            largest = np.inf                                # keep iterating, information hasn't arrived
+        elif not is_informative(v.belief):
+            largest = np.inf                                # first informative belief: no old mean to compare
+        else:
+            largest = max(largest, float(np.abs(new.mean() - v.belief.mean()).max()))
+
+        v.belief = new
+    return largest
+
+    
+def iterate(
+    graph: PoseGraph,
+    damping: float = 0.0,
+    comm: Comm | None = None
+    ) -> float:
+    """
+    Same three lines as Phase A: send_variable_messages, send_factor_messages, return update_beliefs.
+    One call = one synchronous flooding iteration over the whole graph.
+    """
+    send_variable_messages(graph, comm)
+    send_factor_messages(graph, damping, comm)
+    return update_beliefs(graph)
+
+def update_means(
+    graph: PoseGraph
+    ) -> float:
+    """
+    Gauss-Newton step: x̄_v ← x̄_v @ exp(δ_v) with δ_v = belief_v.mean().
+    Returns max |δ|.
+    """
+    bad = [(v.rover, v.k) for v in graph.variables if not is_informative(v.belief)]
+    if bad: 
+        raise RuntimeError(f"beliefs not informative after the inner loop: {bad[:10]} ...")
+    largest = 0.0
+    for v in graph.variables:
+        d = v.belief.mean()
+        v.mean = v.mean @ exp(d)          # right perturbation, as in every factor's jacobian
+        largest = max(largest, float(np.abs(d).max()))
+    return largest
+
+def run_gbp(
+    graph: PoseGraph,
+    outer: int = 20,                    # max Gauss-Newton steps
+    inner: int = 2000,                  # max flooding iterations per step
+    tol: float = 1e-10,                 # inner loop stops when update_beliefs < tol
+    damping: float = 0.0,
+    step_tol: float = 1e-8,             # outer loop stops when update_means < step_tol
+    comm: Comm | None = None,
+    history: list | None = None,        # appended per GN step: [x̄_v (4,4) for every variable]
+    iterations: list | None = None,     # appended per GN step: inner iterations used (int)
+) -> list[np.ndarray]:                  # final x̄_v, in variable order, (4,4) each
+    """
+    Run Phase C.1
+    """
+    for _ in range(outer):
+        linearize(graph)
+        for n_iter in range(1, inner + 1):
+            change = iterate(graph, damping, comm)
+            if change < tol:
+                break
+        else:
+            print(f"run_gbp: inner loop not converged after {inner} iterations (last change {change:.3g})")
+        if iterations is not None: iterations.append(n_iter)
+        step = update_means(graph)
+        if history is not None: history.append([v.mean.copy() for v in graph.variables])
+        if step < step_tol: break
+    return [v.mean.copy() for v in graph.variables]

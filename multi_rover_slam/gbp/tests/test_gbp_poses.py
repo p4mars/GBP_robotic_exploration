@@ -4,7 +4,7 @@ Implement gbp/poses.py step by step (docs/coding_guide_c1_*.md); each step's tes
 
     cd multi_rover_slam && python3 -m pytest gbp/tests/test_gbp_poses.py -q -k <section>
 
-Sections so far: keyframes (Step 1), sightings (Step 3), build (Step 4).
+Sections so far: keyframes (Step 1), sightings (Step 3), build (Step 4), loop (Step 5).
 
 ``gbp.poses`` is imported as a module (``P``) so that a section's tests run as soon as its functions
 exist, even while later ones are still missing.
@@ -515,3 +515,183 @@ def test_build_recorded_run_structure():
                 linked |= {i, j}
                 changed = True
     assert linked == set(range(N_ROVERS)), f"rovers {set(range(N_ROVERS)) - linked} never sighted"
+
+
+# ====================================================================== loop (Step 5)
+#   python3 -m pytest gbp/tests/test_gbp_poses.py -q -k loop
+#   guide: docs/coding_guide_c1_step5_gbp_loop.md
+
+from gbp.gbp import Comm, factor_message  # noqa: E402
+
+
+def chain_graph(seed=5):
+    """One rover, no sightings: a pure odometry chain (a tree) with the tight prior on x_{0,0}.
+
+    Means k >= 1 are moved off the truth so the linearized system has a non-zero solution.
+    """
+    gt, odom, F, _ = shared_frame_scene()
+    graph = build(odom[:1], [], F[:1], DRIFT)
+    rng = np.random.default_rng(seed)
+    for v in graph.variables[1:]:
+        v.mean = v.mean @ exp(np.r_[rng.normal(0, 0.005, 3), rng.normal(0, 0.02, 3)])
+    return gt, graph
+
+
+def small_shared_frame_scene(n_rovers=3, n_frames=96):
+    """shared_frame_scene, smaller: 3 rovers x 8 keyframes. Flooding on the loopy graph needs hundreds
+    of iterations per Gauss-Newton step (about 1000 on the default 4 x 17 scene), so keep it small."""
+    gt_world, odom, _ = synthetic_scene(n_rovers=n_rovers, n_frames=n_frames)
+    to_shared = inv(gt_world[0][0])
+    gt = [np.einsum("ij,njk->nik", to_shared, g) for g in gt_world]
+    return gt, odom, [g[0] for g in gt], synthetic_observations(gt)
+
+
+def wrong_frames_graph(seed=3):
+    """Rovers with sightings (loopy), frames off by ~0.5 deg / 5 cm as Phase A leaves them."""
+    gt, odom, F_true, observations = small_shared_frame_scene()
+    rng = np.random.default_rng(seed)
+    F_wrong = [F_true[0]] + [Fi @ exp(np.r_[rng.normal(0, 0.01, 3), rng.normal(0, 0.05, 3)])
+               for Fi in F_true[1:]]
+    return gt, build(odom, observations, F_wrong)
+
+
+def worst_pose_error(gt, graph):
+    return max(np.abs(log(inv(gt[v.rover][v.frame]) @ v.mean)).max() for v in graph.variables)
+
+
+def inner_loop(graph, tol=1e-12, max_iter=5000):
+    """Flooding until the beliefs stop changing; returns the number of iterations used."""
+    for n in range(1, max_iter + 1):
+        if P.iterate(graph) < tol:
+            return n
+    raise AssertionError(f"inner loop did not converge in {max_iter} iterations")
+
+
+def random_spd_gaussian(seed):
+    rng = np.random.default_rng(seed)
+    A = rng.normal(size=(6, 6))
+    return Gaussian(rng.normal(size=6), A @ A.T + 6 * np.eye(6))
+
+
+def assert_gaussian_equal(g, h, **tol):
+    np.testing.assert_allclose(g.eta, h.eta, **tol)
+    np.testing.assert_allclose(g.Lam, h.Lam, **tol)
+
+
+def test_loop_is_informative():
+    """Only a positive definite precision counts; round-off around zero must not (matrix_rank would accept it)."""
+    assert not P.is_informative(Gaussian.zeros(6))
+    assert not P.is_informative(Gaussian(np.zeros(6), np.diag([1.0, 1.0, 1.0, 1.0, 1.0, 0.0])))   # rank 5
+    noise = np.diag([1e-9, 1e-9, 1e-9, 1e-9, 1e-9, -1e-12])                                      # round-off
+    assert not P.is_informative(Gaussian(np.zeros(6), noise))
+    assert P.is_informative(random_spd_gaussian(0))
+
+
+def test_loop_variable_messages_cross_link_only():
+    """inbox = belief - message; only sighting nodes' inbox_b (b -> a) goes through Comm, nothing local does."""
+    _, graph = wrong_frames_graph()
+    P.linearize(graph)
+    for v_id, v in enumerate(graph.variables):                # informative beliefs everywhere
+        v.belief = random_spd_gaussian(v_id)
+    for fid, fn in enumerate(graph.factors):                  # non-zero old messages, to see the subtraction
+        fn.msg_to_a, fn.msg_to_b = random_gaussian6(2 * fid), random_gaussian6(2 * fid + 1)
+    V = graph.variables
+    n_obs = sum(fn.kind == "obs" for fn in graph.factors)
+    assert n_obs > 0
+
+    comm = Comm(drop_prob=1.0)                                # every radio message is lost
+    P.send_variable_messages(graph, comm)
+    for fn in graph.factors:
+        assert_gaussian_equal(fn.inbox_a, V[fn.a].belief - fn.msg_to_a, atol=1e-12)
+        if fn.kind == "odom":
+            assert_gaussian_equal(fn.inbox_b, V[fn.b].belief - fn.msg_to_b, atol=1e-12)
+        else:
+            assert not fn.inbox_b.eta.any() and not fn.inbox_b.Lam.any()     # dropped: unchanged
+    assert comm.dropped == n_obs and sum(comm.sent.values()) == 0
+
+    comm = Comm(drop_prob=0.0)
+    P.send_variable_messages(graph, comm)
+    assert sum(comm.sent.values()) == n_obs
+    for fn in graph.factors:
+        assert_gaussian_equal(fn.inbox_b, V[fn.b].belief - fn.msg_to_b, atol=1e-12)
+        if fn.kind == "obs":                                  # sent by b's rover, to a's rover (the owner)
+            assert comm.sent[V[fn.b].rover, V[fn.a].rover] > 0
+
+
+def test_loop_factor_messages_skip_empty_inbox():
+    """Right after linearize only the first poses (priors) carry information: exactly the messages
+    leaving them are computed (and equal factor_message), every other message stays exactly zero."""
+    _, graph = wrong_frames_graph()
+    P.linearize(graph)
+    P.send_variable_messages(graph)
+    P.send_factor_messages(graph)
+    V = graph.variables
+    n_computed = 0
+    for fn in graph.factors:
+        for msg, source, to_first in ((fn.msg_to_a, fn.b, True), (fn.msg_to_b, fn.a, False)):
+            if V[source].prior.Lam.any():
+                expected = factor_message(fn.linear, V[source].prior, to_first=to_first)
+                assert_gaussian_equal(msg, expected, rtol=1e-9, atol=1e-9)
+                n_computed += 1
+            else:
+                assert not msg.eta.any() and not msg.Lam.any()
+    assert n_computed > 0
+
+
+def test_loop_beliefs_report_singular_until_informed():
+    """On a chain, information moves one hop per iteration: update_beliefs reports inf until the last
+    pose is informed (K-1 iterations), then finite changes; each belief is prior + its incoming messages."""
+    _, graph = chain_graph()
+    K_ = len(graph.variables)
+    P.linearize(graph)
+    changes = [P.iterate(graph) for _ in range(K_ + 2)]
+    assert all(c == np.inf for c in changes[:K_ - 1]), changes
+    assert all(np.isfinite(c) for c in changes[K_ - 1:]), changes
+    for v_id, v in enumerate(graph.variables):
+        expected = v.prior.copy()
+        for fid in v.factor_ids:
+            expected = expected + P.message_to(graph.factors[fid], v_id)
+        assert_gaussian_equal(v.belief, expected, atol=1e-12)
+
+
+def test_loop_inner_matches_joint_solve():
+    """(a) Chain = tree: GBP beliefs equal the exact marginals, means and covariances.
+    (b) Sightings make the graph loopy: the means are still exact (covariances are not, not checked)."""
+    for make, check_cov in ((chain_graph, True), (wrong_frames_graph, False)):
+        _, graph = make()
+        P.linearize(graph)
+        inner_loop(graph)
+        eta, Lam = joint_information(graph)
+        mu = np.linalg.solve(Lam, eta)
+        cov = np.linalg.inv(Lam) if check_cov else None
+        for v_id, v in enumerate(graph.variables):
+            s = slice(6 * v_id, 6 * v_id + 6)
+            np.testing.assert_allclose(v.belief.mean(), mu[s], atol=1e-9, err_msg=f"{make.__name__} var {v_id}")
+            if check_cov:
+                np.testing.assert_allclose(v.belief.cov(), cov[s, s], rtol=1e-6, atol=1e-14)
+
+
+def test_loop_run_gbp_reaches_truth():
+    """Relinearization + message passing reach the true poses, also with stale messages from a lossy
+    radio; update_means refuses to step while a belief is not informative and leaves the graph unchanged."""
+    gt, graph = wrong_frames_graph()
+    assert worst_pose_error(gt, graph) > 0.01
+    history, iterations = [], []
+    means = P.run_gbp(graph, history=history, iterations=iterations)
+    assert worst_pose_error(gt, graph) < 1e-6
+    assert len(means) == len(graph.variables)
+    assert len(iterations) == len(history) > 0 and all(n >= 1 for n in iterations)
+
+    gt, graph = wrong_frames_graph()
+    comm = Comm(drop_prob=0.3, seed=0)
+    P.run_gbp(graph, comm=comm)
+    assert worst_pose_error(gt, graph) < 1e-6
+    assert comm.dropped > 0
+
+    _, graph = chain_graph()
+    P.linearize(graph)                                        # beliefs = priors: only x_{0,0} informative
+    before = [v.mean.copy() for v in graph.variables]
+    with pytest.raises(RuntimeError):
+        P.update_means(graph)
+    for v, m in zip(graph.variables, before):
+        np.testing.assert_array_equal(v.mean, m)
