@@ -1,7 +1,7 @@
 """Checks for gbp/data.py on a recorded run.
 
 Run all tests:      cd multi_rover_slam && python3 -m pytest gbp/tests -q
-Or as a script:     cd multi_rover_slam && python3 gbp/tests/test_gbp_a.py   (prints a short summary)
+Or as a script:     cd multi_rover_slam && python3 gbp/tests/test_gbp_data.py   (prints a short summary)
 """
 import csv
 import sys
@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # multi_rover_slam
 from cslam_bridge.run_data import load_run  # noqa: E402
 from cslam_bridge.odometry import drifted_odometry  # noqa: E402
 from multi_rover_setup.cameras import matrix_to_quat_xyzw, project_points  # noqa: E402
+from gbp import data as D  # noqa: E402  (module import: tests of not-yet-written functions fail alone)
 from gbp.data import TARGET_OFFSET_M, read_base_poses, read_observations, target_offset  # noqa: E402
 
 
@@ -150,6 +151,22 @@ def test_seed_is_reproducible():
     a, b, c = read_observations(RUN, seed=0), read_observations(RUN, seed=0), read_observations(RUN, seed=1)
     np.testing.assert_array_equal(np.array([o.z for o in a]), np.array([o.z for o in b]))
     assert not np.array_equal(np.array([o.z for o in a]), np.array([o.z for o in c]))
+
+
+# ---------------------------------------------------------------- keyframe_step (C1 Step 1)
+#   python3 -m pytest gbp/tests/test_gbp_data.py -q -k keyframes
+
+def test_keyframes_step_matches_observation_filter():
+    """One definition of the step for the observation filter and the keyframe grid.
+
+    Python rounds halves to even: 12.5 -> 12, not 13. read_observations used round(every_s * fps) inline,
+    keyframe_step must give exactly the same number.
+    """
+    assert D.keyframe_step(1.0, 12.5) == 12 == STEP
+    assert D.keyframe_step(2.0, 12.5) == 25
+    assert D.keyframe_step(0.5, 12.5) == round(0.5 * 12.5)
+    with pytest.raises(ValueError):
+        D.keyframe_step(0.01, 12.5)          # less than one frame period -> step 0
 
 
 # ---------------------------------------------------------------- measurement model (what the GBP factor will use)

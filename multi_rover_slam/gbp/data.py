@@ -75,6 +75,20 @@ def target_offset(
     
     return np.median(pts_cam, axis=0)
 
+def keyframe_step(
+    every_s: float,
+    fps: float
+    ) -> int:
+    """
+    Frames between two kept observation frames (= between two keyframes).
+    The single definition shared by read_observations and gbp.poses.keyframe_grid.
+    Note: Python rounds halves to even, so round(1.0 * 12.5) == 12.
+    """
+    step = round(every_s * fps)
+    if step < 1:
+        raise ValueError(f"every_s={every_s} at fps={fps} is less than one frame (step {step})")
+    return step
+
 def read_observations(
     run_dir: str,
     *,
@@ -96,12 +110,13 @@ def read_observations(
         rows = list(csv.DictReader(f))
 
     rng = np.random.default_rng(seed)
+    step = keyframe_step(every_s, fps)
     observations = []
     for row in rows:
         if (
             row['visible'] == '0' # visible only
             or
-            int(row['frame']) % round(every_s * fps) != 0 # only every second
+            int(row['frame']) % step != 0 # only every keyframe
         ): continue
         
         i = int(row["observer"].split("__")[0].rsplit("_", 1)[1])
