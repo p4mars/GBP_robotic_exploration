@@ -8,17 +8,24 @@ With c_i = c_j = I, ObservationFactor's prediction inv(F_i @ c_i) @ F_j @ c_j @ 
 inv(x_i) @ x_j @ o_j, the sighting between two camera poses. All sightings between the same two
 variables (i saw j and j saw i in the same frame) are grouped into one factor node, ordered so the
 lower rover's variable comes first; sightings made by the higher rover are flagged as swapped.
+
+Step 4: graph structures and build. One PoseVariable per (rover, keyframe), one PairFactor node per
+odometry segment (inside a rover) and per sighting group (between two rovers), a tight prior on rover 0's
+first pose (it defines the shared frame) and a weak one on every other rover's first pose. linearize()
+turns every node into a 12-D information-form Gaussian at the current means.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from .data import Observation, keyframe_step  # noqa: F401  (keyframe_step re-exported: grid and observation filter share it)
-from .factors import ObservationFactor
+from .factors import ObservationFactor, OdometryFactor, PriorFactor, odometry_covariance
+from .gbp import Gaussian
+from .lie import inv
 
 
 def keyframe_grid(
@@ -150,14 +157,15 @@ def group_sightings(
 
 
 def linearize_oriented(
-    measurements: list[tuple[ObservationFactor, bool]],     # one group from group_sightings
+    measurements: list[tuple[ObservationFactor | OdometryFactor, bool]],  # a group, or [(odometry, False)]
     X_a: np.ndarray,            # (4,4) current mean of the first variable (lower rover)
     X_b: np.ndarray,            # (4,4) current mean of the second variable
     eps: float = 1e-6
     ) -> tuple[np.ndarray, np.ndarray]:     # (12,), (12,12) over (δ_a, δ_b)
     """
-    Sum of the information-form Gaussians of all sightings in one group, in the node's order.
+    Sum of the information-form Gaussians of all measurements of one node, in the node's order.
     A swapped sighting is linearized in its own order (observer = b first), then swapped back.
+    Works for any measurement with linearize(X_first, X_second, eps), so odometry factors too.
     """
     eta = np.zeros(12)
     Lam = np.zeros((12, 12))
@@ -169,3 +177,188 @@ def linearize_oriented(
         eta += e
         Lam += L
     return eta, 0.5 * (Lam + Lam.T)
+
+
+# ====================================================================== Step 4: graph structures and build
+
+@dataclass
+class PoseVariable:
+    """x_{rover,k}: rover's camera pose at keyframe k, in the shared frame (rover 0's odom frame)."""
+    rover: int
+    k: int                      # keyframe index within the rover
+    frame: int                  # frame index in the run, keyframes[k]
+    mean: np.ndarray            # (4,4) x̄, current linearization point
+    prior: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    belief: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    factor_ids: list[int] = field(default_factory=list)     # indices into PoseGraph.factors
+
+
+@dataclass
+class PairFactor:
+    """
+    One factor node between two pose variables, holding all measurements that link them.
+
+    kind "odom": one OdometryFactor between x_{i,k} and x_{i,k+1}; stays on rover i.
+    kind "obs":  the sightings of one unordered variable pair; a = lower rover, which owns the node,
+                 so msg_to_b and inbox_b are the ones that cross the radio link.
+    """
+    a: int                      # variable index, first 6 of the 12-vector
+    b: int                      # variable index, last 6
+    kind: str                   # "odom" or "obs"
+    measurements: list          # [(measurement, swapped)], measurement.linearize(X_first, X_second)
+    linear: Gaussian = field(default_factory=lambda: Gaussian.zeros(12))   # over (δ_a, δ_b)
+    inbox_a: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    inbox_b: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    msg_to_a: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    msg_to_b: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+
+
+@dataclass
+class PoseGraph:
+    variables: list[PoseVariable]
+    factors: list[PairFactor]
+    priors: list[PriorFactor]               # PriorFactor.var is a variable index here
+    index: dict[VarKey, int]                # (rover, k) -> variable index
+    chains: list[list[int]]                 # per rover: odometry factor ids, k = 0 .. K-2 in order
+    keyframes: np.ndarray                   # (K,) frame index of each keyframe, shared by all rovers
+
+
+def segment_steps(
+    odom: np.ndarray,           # (N,4,4) one rover's odometry
+    f_a: int,                   # frame of the earlier keyframe
+    f_b: int                    # frame of the later keyframe, f_b > f_a
+    ) -> np.ndarray:            # (f_b - f_a, 4, 4) frame steps inv(odom[f]) @ odom[f+1]
+    """The frame-to-frame steps between two keyframes, the input of odometry_covariance."""
+    return np.array([inv(odom[f]) @ odom[f + 1] for f in range(f_a, f_b)])
+
+
+def build_pose_graph_from(
+    odom: list[np.ndarray],                 # per rover (N,4,4), camera pose in its own odom frame
+    observations: list[Observation],        # sightings, all on the keyframe grid
+    offsets: list[np.ndarray],              # per rover (3,), target point o_j in camera j
+    intrinsics: list[np.ndarray],           # per rover (3,3), K of rover i's camera
+    keyframes: np.ndarray,                  # (K,) from keyframe_grid
+    F: list[np.ndarray],                    # per rover (4,4): odom_i -> shared frame (Phase A result)
+    drift: dict,                            # trans_sigma, yaw_bias_deg_per_m, yaw_sigma_deg_per_m (missing = 0)
+    *,
+    bias_mode: str = "ignore",
+    odom_floor: tuple[float, float] = (1e-4, 1e-3),
+    prior_sigma: float = 1e-4,
+    weak_prior_sigma: float = 10.0,
+    ) -> PoseGraph:
+    """
+    The C1 pose graph from plain arrays (build_pose_graph unpacks a RunData into this).
+
+    Order: variables rover by rover, k ascending; factors: all odometry factors rover by rover,
+    then the sighting nodes in group_sightings order. All Gaussians start at zero; call linearize().
+    """
+    n_rovers = len(odom)
+    if len(F) != n_rovers:
+        raise ValueError(f"{len(F)} frames F for {n_rovers} rovers")
+    unplaced = [i for i, Fi in enumerate(F) if Fi is None]
+    if unplaced:
+        raise ValueError(f"rovers {unplaced} have no frame F (not connected to rover 0 in Phase A)")
+    keyframes = np.asarray(keyframes)
+    if len(keyframes) < 1 or keyframes[0] != 0 or np.any(np.diff(keyframes) <= 0):
+        raise ValueError("keyframes must start at 0 and be strictly increasing")
+    for i, o in enumerate(odom):
+        if keyframes[-1] >= len(o):
+            raise ValueError(f"rover {i}: keyframe {keyframes[-1]} beyond its {len(o)} odometry frames")
+
+    # 1. variables, initialized from the Phase A frames: x̄ = F_i @ odom_i[f_k]
+    variables: list[PoseVariable] = []
+    index: dict[VarKey, int] = {}
+    for i in range(n_rovers):
+        for k, f in enumerate(keyframes):
+            index[i, k] = len(variables)
+            variables.append(PoseVariable(rover=i, k=k, frame=int(f), mean=F[i] @ odom[i][f]))
+
+    factors: list[PairFactor] = []
+
+    def add_factor(fn: PairFactor) -> int:
+        fid = len(factors)
+        factors.append(fn)
+        variables[fn.a].factor_ids.append(fid)
+        variables[fn.b].factor_ids.append(fid)
+        return fid
+
+    # 2. odometry factors along each rover's chain
+    chains: list[list[int]] = []
+    for i in range(n_rovers):
+        chain = []
+        for k in range(len(keyframes) - 1):
+            f_a, f_b = int(keyframes[k]), int(keyframes[k + 1])
+            cov = odometry_covariance(
+                segment_steps(odom[i], f_a, f_b),
+                trans_sigma=drift.get("trans_sigma", 0.0),
+                yaw_sigma_deg_per_m=drift.get("yaw_sigma_deg_per_m", 0.0),
+                yaw_bias_deg_per_m=drift.get("yaw_bias_deg_per_m", 0.0),
+                bias_mode=bias_mode,
+                floor=odom_floor,
+            )
+            factor = OdometryFactor(z=inv(odom[i][f_a]) @ odom[i][f_b], cov=cov)
+            chain.append(add_factor(PairFactor(index[i, k], index[i, k + 1], "odom", [(factor, False)])))
+        chains.append(chain)
+
+    # 3. sighting nodes, one per unordered variable pair
+    sightings = build_pose_sightings(observations, offsets, intrinsics, keyframes)
+    for (key_a, key_b), measurements in group_sightings(sightings).items():
+        if key_a not in index or key_b not in index:
+            raise ValueError(f"sighting between {key_a} and {key_b}: rover id out of range")
+        add_factor(PairFactor(index[key_a], index[key_b], "obs", measurements))
+
+    # 4. gauge: tight prior x_{0,0} = I (odom_0[0] = I, so the shared frame is rover 0's odom frame);
+    #    weak priors on the other first poses only keep their beliefs invertible early on
+    priors = [PriorFactor(index[0, 0], np.eye(4), np.full(6, prior_sigma))]
+    priors += [PriorFactor(index[i, 0], variables[index[i, 0]].mean.copy(), np.full(6, weak_prior_sigma))
+               for i in range(1, n_rovers)]
+
+    return PoseGraph(variables=variables, factors=factors, priors=priors, index=index,
+                     chains=chains, keyframes=keyframes)
+
+
+def build_pose_graph(
+    data,                                    # RunData from gbp.data.load
+    keyframes: np.ndarray,                   # (K,) from keyframe_grid
+    F: list[np.ndarray],                     # per rover frame from Phase A's run_gbp
+    drift: dict,                             # the drift kwargs data was loaded with
+    **kwargs,                                # bias_mode, odom_floor, prior_sigma, weak_prior_sigma
+    ) -> PoseGraph:
+    """build_pose_graph_from with everything taken from a RunData."""
+    return build_pose_graph_from(
+        odom=data.odom,
+        observations=data.observations,
+        offsets=data.offsets,
+        intrinsics=[s.K for s in data.streams],
+        keyframes=keyframes,
+        F=F,
+        drift=drift,
+        **kwargs,
+    )
+
+
+def linearize(
+    graph: PoseGraph,
+    eps: float = 1e-6
+    ) -> None:
+    """
+    Linearize every prior and factor node at the current means (one Gauss-Newton step).
+    Fills PoseVariable.prior / belief and PairFactor.linear, and resets all messages to zero,
+    because messages computed around old means mean nothing at new ones.
+    """
+    V = graph.variables
+    for v in V:
+        v.prior = Gaussian.zeros(6)
+    for p in graph.priors:
+        eta, Lam = p.linearize(V[p.var].mean)
+        V[p.var].prior = V[p.var].prior + Gaussian(eta, Lam)
+    for v in V:
+        v.belief = v.prior.copy()                   # no messages yet: belief = prior
+
+    for fn in graph.factors:
+        eta, Lam = linearize_oriented(fn.measurements, V[fn.a].mean, V[fn.b].mean, eps)
+        fn.linear = Gaussian(eta, Lam)
+        fn.inbox_a = Gaussian.zeros(6)
+        fn.inbox_b = Gaussian.zeros(6)
+        fn.msg_to_a = Gaussian.zeros(6)
+        fn.msg_to_b = Gaussian.zeros(6)

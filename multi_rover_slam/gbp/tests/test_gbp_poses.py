@@ -4,7 +4,7 @@ Implement gbp/poses.py step by step (docs/coding_guide_c1_*.md); each step's tes
 
     cd multi_rover_slam && python3 -m pytest gbp/tests/test_gbp_poses.py -q -k <section>
 
-Sections so far: keyframes (Step 1), sightings (Step 3).
+Sections so far: keyframes (Step 1), sightings (Step 3), build (Step 4).
 
 ``gbp.poses`` is imported as a module (``P``) so that a section's tests run as soon as its functions
 exist, even while later ones are still missing.
@@ -280,3 +280,238 @@ def test_sightings_recorded_run_groups():
     for (key_a, key_b), meas in groups.items():
         assert key_a[0] < key_b[0] and key_a[1] == key_b[1]
         assert 1 <= len(meas) <= 2                                # at most i->j and j->i per frame
+
+
+# ====================================================================== build (Step 4)
+#   python3 -m pytest gbp/tests/test_gbp_poses.py -q -k build
+
+from gbp.factors import OdometryFactor, odometry_covariance  # noqa: E402
+from gbp.gbp import Gaussian  # noqa: E402
+from gbp.lie import inv, log  # noqa: E402
+
+DRIFT = {"trans_sigma": 0.02, "yaw_bias_deg_per_m": 0.5, "yaw_sigma_deg_per_m": 0.5}
+
+
+def shared_frame_scene():
+    """Synthetic scene expressed in rover 0's odom frame (the shared frame of C1).
+
+    Returns gt (true poses in the shared frame, so gt[0][0] = I), the drift-free odometry, the true
+    frames F (odom_i -> shared) and exact sightings on the keyframe grid.
+    """
+    gt_world, odom, _ = synthetic_scene()
+    to_shared = inv(gt_world[0][0])
+    gt = [np.einsum("ij,njk->nik", to_shared, g) for g in gt_world]
+    F = [g[0] for g in gt]                                   # odom_i[0] = I, so F_i = x_{i,0}
+    return gt, odom, F, synthetic_observations(gt)
+
+
+def build(odom, observations, F, drift=None, **kwargs):
+    n = len(odom)
+    frames = P.keyframe_grid(len(odom[0]), STEP)
+    return P.build_pose_graph_from(odom, observations, [O_J] * n, [K] * n, frames, F, drift or {}, **kwargs)
+
+
+def joint_information(graph):
+    """Dense joint Gaussian over all 6·N tangent unknowns: priors on the diagonal, nodes at (a, b)."""
+    n = len(graph.variables)
+    eta, Lam = np.zeros(6 * n), np.zeros((6 * n, 6 * n))
+    for v_id, v in enumerate(graph.variables):
+        s = slice(6 * v_id, 6 * v_id + 6)
+        eta[s] += v.prior.eta
+        Lam[s, s] += v.prior.Lam
+    for fn in graph.factors:
+        idx = np.r_[6 * fn.a:6 * fn.a + 6, 6 * fn.b:6 * fn.b + 6]
+        eta[idx] += fn.linear.eta
+        Lam[np.ix_(idx, idx)] += fn.linear.Lam
+    return eta, Lam
+
+
+@pytest.fixture(scope="module")
+def built_scene():
+    gt, odom, F, observations = shared_frame_scene()
+    return gt, odom, F, observations, build(odom, observations, F)
+
+
+def test_build_variables_and_index(built_scene):
+    """K variables per rover, rover by rover; index maps (rover, k) to them; means = F_i @ odom_i[f_k]."""
+    gt, odom, F, observations, graph = built_scene
+    n, K_ = len(odom), len(graph.keyframes)
+    assert len(graph.variables) == n * K_
+    assert sorted(graph.index.values()) == list(range(n * K_))
+    for (i, k), v_id in graph.index.items():
+        v = graph.variables[v_id]
+        assert (v.rover, v.k, v.frame) == (i, k, graph.keyframes[k])
+        np.testing.assert_allclose(v.mean, F[i] @ odom[i][v.frame], atol=1e-12)
+        np.testing.assert_allclose(v.mean, gt[i][v.frame], atol=1e-9)      # true F -> true poses
+
+
+def test_build_odometry_chains(built_scene):
+    """K-1 odometry nodes per rover linking (i, k) -> (i, k+1) in order; z is the measured relative motion."""
+    gt, odom, F, observations, graph = built_scene
+    assert len(graph.chains) == len(odom)
+    for i, chain in enumerate(graph.chains):
+        assert len(chain) == len(graph.keyframes) - 1
+        for k, fid in enumerate(chain):
+            fn = graph.factors[fid]
+            assert fn.kind == "odom"
+            assert (fn.a, fn.b) == (graph.index[i, k], graph.index[i, k + 1])
+            (factor, swapped), = fn.measurements
+            assert isinstance(factor, OdometryFactor) and not swapped
+            f_a, f_b = graph.keyframes[k], graph.keyframes[k + 1]
+            np.testing.assert_allclose(factor.z, inv(odom[i][f_a]) @ odom[i][f_b], atol=1e-12)
+            # initial means come from the same odometry, so every odometry residual starts at zero
+            r = factor.residual(graph.variables[fn.a].mean, graph.variables[fn.b].mean)
+            np.testing.assert_allclose(r, 0.0, atol=1e-9)
+
+
+def test_build_odometry_covariance_passthrough():
+    """Each node's covariance is odometry_covariance of exactly its segment, with drift, bias mode and floor."""
+    gt, odom, F, observations = shared_frame_scene()
+    floor = (2e-4, 3e-3)
+    graph = build(odom, observations, F, DRIFT, bias_mode="inflate", odom_floor=floor)
+    for i, chain in enumerate(graph.chains):
+        for k in (0, len(chain) - 1):
+            f_a, f_b = int(graph.keyframes[k]), int(graph.keyframes[k + 1])
+            steps = P.segment_steps(odom[i], f_a, f_b)
+            assert len(steps) == f_b - f_a
+            expected = odometry_covariance(steps, DRIFT["trans_sigma"], DRIFT["yaw_sigma_deg_per_m"],
+                                           DRIFT["yaw_bias_deg_per_m"], "inflate", floor)
+            (factor, _), = graph.factors[chain[k]].measurements
+            np.testing.assert_allclose(factor.cov, expected, rtol=1e-12, atol=1e-18)
+
+
+def test_build_sighting_nodes(built_scene):
+    """One 'obs' node per unordered variable pair (lower rover first, same keyframe); no sighting lost."""
+    gt, odom, F, observations, graph = built_scene
+    obs_nodes = [fn for fn in graph.factors if fn.kind == "obs"]
+    assert obs_nodes
+    pairs = [(fn.a, fn.b) for fn in obs_nodes]
+    assert len(set(pairs)) == len(pairs)
+    assert sum(len(fn.measurements) for fn in obs_nodes) == len(observations)
+    for fn in obs_nodes:
+        va, vb = graph.variables[fn.a], graph.variables[fn.b]
+        assert va.rover < vb.rover and va.k == vb.k
+        for factor, swapped in fn.measurements:
+            assert {factor.i, factor.j} == {va.rover, vb.rover}
+            assert swapped == (factor.i == vb.rover)
+
+
+def test_build_factor_ids_are_the_incidence(built_scene):
+    """variable.factor_ids lists exactly the nodes touching it; no two nodes share an unordered pair."""
+    gt, odom, F, observations, graph = built_scene
+    touching = {v_id: [] for v_id in range(len(graph.variables))}
+    for fid, fn in enumerate(graph.factors):
+        assert fn.a != fn.b
+        touching[fn.a].append(fid)
+        touching[fn.b].append(fid)
+    for v_id, v in enumerate(graph.variables):
+        assert v.factor_ids == touching[v_id]
+    pairs = [frozenset((fn.a, fn.b)) for fn in graph.factors]
+    assert len(set(pairs)) == len(pairs)
+
+
+def test_build_priors(built_scene):
+    """Tight identity prior on (0, 0), weak priors on every other rover's first pose, nothing else."""
+    gt, odom, F, observations, graph = built_scene
+    assert len(graph.priors) == len(odom)
+    tight, *weak = graph.priors
+    assert tight.var == graph.index[0, 0]
+    np.testing.assert_array_equal(tight.mean, np.eye(4))
+    np.testing.assert_array_equal(tight.sigma, np.full(6, 1e-4))
+    assert [p.var for p in weak] == [graph.index[i, 0] for i in range(1, len(odom))]
+    for p in weak:
+        np.testing.assert_allclose(p.mean, graph.variables[p.var].mean)
+        np.testing.assert_array_equal(p.sigma, np.full(6, 10.0))
+
+
+def test_build_rejects_bad_input():
+    gt, odom, F, observations = shared_frame_scene()
+    with pytest.raises(ValueError):
+        build(odom, observations, F[:-1])                     # one frame missing
+    with pytest.raises(ValueError):
+        build(odom, observations, [F[0], None] + F[2:])       # rover not placed by Phase A
+    frames = np.array([0, 12, len(odom[0])])                  # last keyframe beyond the odometry
+    with pytest.raises(ValueError):
+        P.build_pose_graph_from(odom, [], [O_J] * len(odom), [K] * len(odom), frames, F, {})
+
+
+def test_build_linearize_at_truth(built_scene):
+    """At the true poses nothing pulls (all eta ~ 0), messages are reset, belief = prior, Lam symmetric PSD."""
+    gt, odom, F, observations, graph = built_scene
+    for fn in graph.factors:                                  # leftovers that linearize must clear
+        fn.msg_to_a = fn.msg_to_b = fn.inbox_a = fn.inbox_b = random_gaussian6()
+    P.linearize(graph)
+    for v in graph.variables:
+        np.testing.assert_array_equal(v.belief.eta, v.prior.eta)
+        np.testing.assert_array_equal(v.belief.Lam, v.prior.Lam)
+    for fn in graph.factors:
+        for g in (fn.msg_to_a, fn.msg_to_b, fn.inbox_a, fn.inbox_b):
+            assert not g.eta.any() and not g.Lam.any()
+        scale = np.abs(fn.linear.Lam).max()
+        np.testing.assert_allclose(fn.linear.eta, 0.0, atol=1e-6 * np.sqrt(scale))
+        np.testing.assert_allclose(fn.linear.Lam, fn.linear.Lam.T, atol=1e-9 * scale)
+        assert np.linalg.eigvalsh(fn.linear.Lam).min() > -1e-6 * scale
+    fn = graph.factors[graph.chains[1][3]]                    # an odometry node equals its factor alone
+    (factor, _), = fn.measurements
+    eta, Lam = factor.linearize(graph.variables[fn.a].mean, graph.variables[fn.b].mean)
+    np.testing.assert_allclose(fn.linear.eta, eta, atol=1e-9)
+    np.testing.assert_allclose(fn.linear.Lam, 0.5 * (Lam + Lam.T), rtol=1e-9)
+
+
+def random_gaussian6(seed=0):
+    rng = np.random.default_rng(seed)
+    A = rng.normal(size=(6, 6))
+    return Gaussian(rng.normal(size=6), A @ A.T)
+
+
+def test_build_gauss_newton_reaches_truth():
+    """The graph is well-posed and means the right thing: started from wrong rover frames, a few dense
+    Gauss-Newton steps on the linearized graph reach the true poses. Odometry alone cannot do that
+    (it only fixes poses within a rover), so this checks that sightings tie the rovers together."""
+    gt, odom, F_true, observations = shared_frame_scene()
+    rng = np.random.default_rng(3)
+    # frame errors of the size Phase A leaves (~0.5 deg, ~5 cm). Much larger ones (3 deg, 20 cm) make
+    # undamped Gauss-Newton diverge on this scene: the reason C1 starts from Phase A's frames.
+    F_wrong = [F_true[0]] + [Fi @ exp(np.r_[rng.normal(0, 0.01, 3), rng.normal(0, 0.05, 3)])
+               for Fi in F_true[1:]]                                   # rover 0 stays the gauge
+    graph = build(odom, observations, F_wrong)
+
+    def worst_error():
+        return max(np.abs(log(inv(gt[v.rover][v.frame]) @ v.mean)).max() for v in graph.variables)
+
+    assert worst_error() > 0.01
+    for _ in range(6):
+        P.linearize(graph)
+        eta, Lam = joint_information(graph)
+        assert np.linalg.eigvalsh(Lam).min() > 0                          # every direction constrained
+        delta = np.linalg.solve(Lam, eta)
+        for v_id, v in enumerate(graph.variables):
+            v.mean = v.mean @ exp(delta[6 * v_id:6 * v_id + 6])
+    # weak priors (10 m / 10 rad) sit at the wrong frames and pull a little; sightings dominate
+    assert worst_error() < 1e-6
+
+
+@needs_run
+def test_build_recorded_run_structure():
+    """Recorded run (GT base poses as stand-in odometry): sizes add up and sightings connect every rover to rover 0."""
+    base = read_base_poses(RUN, N_ROVERS)
+    odom = [np.einsum("ij,njk->nik", inv(b[0]), b) for b in base]
+    frames = P.keyframe_grid(len(base[0]), keyframe_step(1.0, 12.5))
+    observations = read_observations(RUN, every_s=1.0, fps=12.5)
+    graph = P.build_pose_graph_from(odom, observations, [O_J] * N_ROVERS, [K] * N_ROVERS, frames,
+                                    [np.eye(4)] * N_ROVERS, {})
+    assert len(graph.variables) == N_ROVERS * len(frames)
+    assert sum(fn.kind == "odom" for fn in graph.factors) == N_ROVERS * (len(frames) - 1)
+    assert sum(len(fn.measurements) for fn in graph.factors if fn.kind == "obs") == len(observations)
+
+    linked = {0}                                              # rover graph via sighting nodes
+    edges = {(graph.variables[fn.a].rover, graph.variables[fn.b].rover)
+             for fn in graph.factors if fn.kind == "obs"}
+    changed = True
+    while changed:
+        changed = False
+        for i, j in edges:
+            if (i in linked) != (j in linked):
+                linked |= {i, j}
+                changed = True
+    assert linked == set(range(N_ROVERS)), f"rovers {set(range(N_ROVERS)) - linked} never sighted"
