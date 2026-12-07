@@ -159,14 +159,14 @@ def frame_metrics(result: dict) -> list[dict]:
     return rows
 
 
-def trajectory_eval(result: dict, cslam: Evaluation) -> Evaluation:
-    """GBP trajectories ``F_gbp[j] @ odom[j]`` at cslam's keyframes, as an :class:`Evaluation`.
+def trajectory_eval_poses(data, est_poses: list[np.ndarray], cslam: Evaluation) -> Evaluation:
+    """Per-frame pose estimates as an :class:`Evaluation`, scored like cslam.
 
-    Same keyframes, same anchoring of the odometry column (oracle frames: first-keyframe GT pose)
-    and the same joint Umeyama alignment as :func:`cslam_bridge.evaluate.evaluate`.
-    Rovers that cslam never merged are evaluated at every frame.
+    ``est_poses``: per rover ``(N, 4, 4)``, the estimated camera pose at every frame in the shared frame.
+    Scored at cslam's keyframes (every frame for rovers cslam never merged), with the same odometry
+    anchoring (oracle frames: first-keyframe GT pose) and the same joint Umeyama alignment as
+    :func:`cslam_bridge.evaluate.evaluate`. Used by Phase A (frame @ odometry) and C1 (keyframe poses).
     """
-    data = result["data"]
     track_of = {t.robot_id: t for t in cslam.tracks}
     raw = []
     for j, stream in enumerate(data.streams):
@@ -179,8 +179,8 @@ def trajectory_eval(result: dict, cslam: Evaluation) -> Evaluation:
             keys = list(idx)
         gt_poses = stream.poses[idx]
         odom_poses = data.odom[j][idx]
-        est_poses = np.einsum("ij,njk->nik", result["F_gbp"][j], odom_poses)
-        raw.append((stream.robot_id, keys, gt_poses, odom_poses, est_poses))
+        est = est_poses[j][idx]
+        raw.append((stream.robot_id, keys, gt_poses, odom_poses, est))
 
     all_est = np.concatenate([r[4][:, :3, 3] for r in raw])
     all_gt = np.concatenate([r[2][:, :3, 3] for r in raw])
@@ -189,6 +189,13 @@ def trajectory_eval(result: dict, cslam: Evaluation) -> Evaluation:
                          transform_points(T, est[:, :3, 3]), True, gt, odom, est)
               for rid, keys, gt, odom, est in raw]
     return Evaluation(None, tracks, [], cslam.stamps, PoseGraph(), T)
+
+
+def trajectory_eval(result: dict, cslam: Evaluation) -> Evaluation:
+    """Phase A: GBP trajectories ``F_gbp[j] @ odom[j]``, scored by :func:`trajectory_eval_poses`."""
+    data = result["data"]
+    est = [np.einsum("ij,njk->nik", F, odom) for F, odom in zip(result["F_gbp"], data.odom)]
+    return trajectory_eval_poses(data, est, cslam)
 
 
 def mean_ate(result: Evaluation) -> dict:
@@ -203,13 +210,16 @@ def mean_ate(result: Evaluation) -> dict:
 #####################################
 
 
-def new_result_dir(run_dir: Path, label: str | None) -> Path:
-    """``<run>/gbp/<yy-mm-dd_HH-MM>_gt_gbpA[_<label>][_<n>]/`` and ``gbp/latest`` pointing at it."""
+def new_result_dir(run_dir: Path, label: str | None, suffix: str = "gt_gbpA", root: Path | None = None) -> Path:
+    """``<root>/<yy-mm-dd_HH-MM>_<suffix>[_<label>][_<n>]/`` and ``<root>/latest`` pointing at it.
+
+    ``root`` defaults to ``<run>/gbp``; ``suffix`` is ``gt_gbpA`` for Phase A, ``gt_gbpC1`` for C1.
+    """
     if label is not None and not re.fullmatch(r"[A-Za-z0-9.-]+", label):
         raise SystemExit(f"--label may only contain letters, digits, '-' and '.', got {label!r}")
-    root = run_dir / GBP_DIR
+    root = Path(root) if root is not None else run_dir / GBP_DIR
     root.mkdir(parents=True, exist_ok=True)
-    base = f"{datetime.now():{NAME_FORMAT}}_gt_gbpA" + (f"_{label}" if label else "")
+    base = f"{datetime.now():{NAME_FORMAT}}_{suffix}" + (f"_{label}" if label else "")
     name, n = base, 1
     while (root / name).exists():
         n += 1

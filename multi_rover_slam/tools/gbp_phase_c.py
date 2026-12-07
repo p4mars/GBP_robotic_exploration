@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Evaluate GBP Phase C1 (one pose per keyframe: odometry + rover-to-rover sightings) on a recorded run.
+
+Same "dirty" gt_drift evaluation as tools/gbp_phase_a.py: the odometry is recomputed with
+drifted_odometry from the drift settings of a cslam gt_drift session of the same run, and the
+trajectories are scored at that session's keyframes, so C1, Phase A and Swarm-SLAM compare row by row.
+Phase A runs first on all sightings and provides the initial frames.
+
+Usage (from multi_rover_slam/):
+    python3 tools/gbp_phase_c.py <run> --cslam-session <run>/slam/<gt session>
+    python3 tools/gbp_phase_c.py <run> --cslam-session ... --no-bias --label nobias   # consistency check
+    python3 tools/gbp_phase_c.py <run> --cslam-session ... --max-s 10 --label smoke   # quick run
+
+Outputs: <run>/gbp/<yy-mm-dd_HH-MM>_gt_gbpC1[_<label>]/
+    session.yaml, poses.csv, ate.csv, summary.yaml, trajectories_indiv.png, estimate.npz
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import sys
+import time
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # multi_rover_slam/
+
+import numpy as np  # noqa: E402
+import yaml  # noqa: E402
+
+from cslam_bridge import evaluate as ev_mod  # noqa: E402
+from cslam_bridge import session as sessions  # noqa: E402
+from cslam_bridge.evaluate import evaluate, plot_trajectories_indiv, write_ate_csv  # noqa: E402
+from gbp import gbp as gbp_a  # noqa: E402   Phase A's loop, used as initializer
+from gbp.data import keyframe_step, load  # noqa: E402
+from gbp.evaluation import pose_ground_truth, pose_metrics, rover_trajectories, summarize_poses  # noqa: E402
+from gbp.factors import PriorFactor, build_factors  # noqa: E402
+from gbp.init import initialize  # noqa: E402
+from gbp.lie import inv  # noqa: E402
+from gbp.poses import build_pose_graph, keyframe_grid, run_gbp  # noqa: E402
+from gbp.reference import gauss_newton_reference  # noqa: E402
+from gbp_phase_a import (  # noqa: E402   tools/ is on sys.path when run as a script
+    drift_of, gbp_kwargs_of, mean_ate, new_result_dir, obs_kwargs_of, trajectory_eval_poses, write_rows,
+)
+
+FPS = 12.5                  # recording rate; the same default as gbp.data.read_observations
+PRIOR_SIGMA = 1e-4          # gauge prior x_{0,0} = I (and Phase A's F_0 = I)
+WEAK_PRIOR_SIGMA = 10.0     # weak prior on every other rover's first pose (and Phase A frame)
+C1_KEYS = ("bias_mode", "odom_floor_rad", "odom_floor_m", "max_s")
+RUN_KEYS = ("outer", "inner", "tol", "damping", "step_tol")   # gbp_kwargs that go to run_gbp
+
+
+#####################################
+## Pipeline                        ##
+#####################################
+
+
+def phase_a_frames(data) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Phase A on all sightings, as the initializer of C1: Umeyama spanning tree (``F_init``), then GBP over
+    the frames (``F_A``). No Comm: initialization is not part of the experiment. Raises RuntimeError if a
+    rover is never connected to rover 0 by sightings."""
+    n = len(data.streams)
+    factors = build_factors(data)
+    F_init = initialize(factors, n)
+    unreached = [k for k, F in enumerate(F_init) if F is None]
+    if unreached:
+        raise RuntimeError(f"rovers {unreached} are never connected to rover 0 by observations; "
+                           "C1 cannot initialize them (lower --every-s or use a longer run)")
+    priors = [PriorFactor(0, np.eye(4), np.full(6, PRIOR_SIGMA))]
+    priors += [PriorFactor(k, F_init[k].copy(), np.full(6, WEAK_PRIOR_SIGMA)) for k in range(1, n)]
+    F_A = gbp_a.run_gbp(gbp_a.build_graph(factors, priors, F_init))
+    return F_init, F_A
+
+
+def select_keyframes(n_frames: int, step: int, max_s: float | None = None) -> np.ndarray:
+    """The C1 keyframe grid ``(K,)``, optionally cut so the graph covers only the first ``max_s`` seconds."""
+    frames = keyframe_grid(n_frames, step)
+    if max_s is not None:
+        frames = frames[frames < round(max_s * FPS)]
+    if len(frames) < 2:
+        raise ValueError(f"max_s={max_s} leaves {len(frames)} keyframe(s); need at least 2")
+    return frames
+
+
+def run_once(run_dir: Path, drift: dict, obs_kwargs: dict, gbp_kwargs: dict, c1_kwargs: dict) -> dict:
+    """Load → Phase A frames → C1 pose graph → GBP → Gauss-Newton reference, plus the ground truth.
+
+    The reference solves a copy of the graph taken before GBP, so both start from the same Phase A poses.
+    With ``max_s`` the pose graph (and its sightings) stops early; Phase A still uses the whole run.
+    """
+    data = load(run_dir, **drift, **obs_kwargs)
+    F_init, F_A = phase_a_frames(data)
+
+    step = keyframe_step(obs_kwargs["every_s"], FPS)
+    keyframes = select_keyframes(len(data.odom[0]), step, c1_kwargs["max_s"])
+    observations = [o for o in data.observations if o.frame <= keyframes[-1]]
+    graph = build_pose_graph(
+        replace(data, observations=observations), keyframes, F_A, drift,
+        bias_mode=c1_kwargs["bias_mode"],
+        odom_floor=(c1_kwargs["odom_floor_rad"], c1_kwargs["odom_floor_m"]),
+        prior_sigma=PRIOR_SIGMA, weak_prior_sigma=WEAK_PRIOR_SIGMA,
+    )
+    X_init = np.array([v.mean.copy() for v in graph.variables])
+    graph_ref = copy.deepcopy(graph)                    # before GBP moves the means
+
+    comm = gbp_a.Comm(drop_prob=gbp_kwargs["drop_prob"], seed=obs_kwargs["seed"])
+    history: list = []
+    iterations: list = []
+    t0 = time.perf_counter()
+    X_gbp = np.array(run_gbp(graph, comm=comm, history=history, iterations=iterations,
+                             **{k: gbp_kwargs[k] for k in RUN_KEYS}))
+    t_gbp = time.perf_counter() - t0
+    cov_gbp = np.array([v.belief.cov() for v in graph.variables])
+
+    t0 = time.perf_counter()
+    X_ref, cov_ref = gauss_newton_reference(graph_ref)
+    t_ref = time.perf_counter() - t0
+
+    X_true = pose_ground_truth(graph, [s.poses for s in data.streams], data.gt_frames[0])
+    return dict(data=data, observations=observations, keyframes=keyframes, step=step,
+                F_init=F_init, F_A=F_A, graph=graph, comm=comm, history=history, iterations=iterations,
+                X_init=X_init, X_gbp=X_gbp, X_ref=np.array(X_ref), X_true=X_true,
+                cov_gbp=cov_gbp, cov_ref=np.asarray(cov_ref), t_gbp_s=t_gbp, t_ref_s=t_ref)
+
+
+#####################################
+## Outputs                         ##
+#####################################
+
+
+def write_estimate_npz(result: dict, est_c1: list[np.ndarray], est_a: list[np.ndarray], path: Path) -> None:
+    """estimate.npz: the data contract of overseer_viz's GbpLayer (Phase A keys, filled with C1 results)
+    plus the per-pose arrays of C1 (keyframes, x_gbp_r<j>, x_ref_r<j>, cov_poses_r<j>, iterations).
+
+    ``cov_gbp`` is the belief covariance of each rover's last keyframe; GbpLayer draws it as if it were a
+    frame covariance, so its ellipse is only indicative for C1.
+    """
+    data, graph = result["data"], result["graph"]
+    n, K = len(data.streams), len(result["keyframes"])
+    arrays = {
+        "world_from_shared": data.gt_frames[0],
+        "labels": np.array([s.label for s in data.streams]),
+        "cov_gbp": np.array([result["cov_gbp"][graph.index[j, K - 1]] for j in range(n)]),
+        "gn_steps": len(result["history"]),
+        "factor_frames": np.array([o.frame for o in result["observations"]], dtype=int),
+        "factor_pairs": np.array([(o.observer, o.target) for o in result["observations"]], dtype=int).reshape(-1, 2),
+        "F_gbp": np.array(result["F_A"]),
+        "F_init": np.array(result["F_init"]),
+        "F_true": np.array([inv(data.gt_frames[0]) @ data.gt_frames[j] for j in range(n)]),
+        "keyframes": np.asarray(result["keyframes"], dtype=int),
+        "iterations": np.asarray(result["iterations"], dtype=int),
+    }
+    for j, stream in enumerate(data.streams):
+        ids = [graph.index[j, k] for k in range(K)]
+        arrays[f"frames_r{j}"] = np.array([int(p.stem) for p in stream.rgb], dtype=int)
+        arrays[f"odom_r{j}"] = data.odom[j]
+        arrays[f"est_r{j}"] = est_c1[j]
+        arrays[f"init_r{j}"] = est_a[j]
+        arrays[f"x_gbp_r{j}"] = result["X_gbp"][ids]
+        arrays[f"x_ref_r{j}"] = result["X_ref"][ids]
+        arrays[f"cov_poses_r{j}"] = result["cov_gbp"][ids]
+    np.savez_compressed(path, **arrays)
+
+
+def evaluate_phase_c(args) -> None:
+    """Run C1 on one recorded run and write a result session next to Phase A's (see module docstring)."""
+    run_dir, cslam_session = args.run.resolve(), sessions.resolve_session(args.cslam_session)
+    drift = drift_of(cslam_session)
+    comparable = True
+    if args.no_drift:       # Phase A sanity check: no drift at all
+        drift = {k: 0.0 for k in drift}
+        comparable = False
+    elif args.no_bias:      # consistency check: random drift only, so the odometry model is exact
+        drift["yaw_bias_deg_per_m"] = 0.0
+        comparable = False
+    obs_kwargs, gbp_kwargs, c1_kwargs = obs_kwargs_of(args), gbp_kwargs_of(args), c1_kwargs_of(args)
+    print(f"run {run_dir.name}, drift {drift}, obs {obs_kwargs}, gbp {gbp_kwargs}, c1 {c1_kwargs}", flush=True)
+    if not comparable:
+        print("note: odometry differs from the cslam session, its ATE is not comparable", flush=True)
+
+    result = run_once(run_dir, drift, obs_kwargs, gbp_kwargs, c1_kwargs)
+    out = new_result_dir(run_dir, args.label, suffix="gt_gbpC1", root=args.out_root)
+    graph, data = result["graph"], result["data"]
+
+    rows = pose_metrics(graph, result["X_true"], result["X_init"], result["X_gbp"],
+                        result["cov_gbp"], result["X_ref"], result["cov_ref"])
+    write_rows(rows, out / "poses.csv")
+
+    cslam = evaluate(data.streams, sessions.logs_dir(cslam_session), sessions.bags_dir(cslam_session))
+    est_c1 = rover_trajectories(graph, list(result["X_gbp"]), data.odom)
+    est_a = [np.einsum("ij,njk->nik", F, odom) for F, odom in zip(result["F_A"], data.odom)]
+    eval_c1 = trajectory_eval_poses(data, est_c1, cslam)
+    eval_a = trajectory_eval_poses(data, est_a, cslam)
+    write_ate_csv(eval_c1, out / "ate.csv")
+    scene = yaml.safe_load((run_dir / "scene.yaml").read_text())
+    style = ev_mod._INDIV_STYLE["optimized"]
+    old_label, style["label"] = style["label"], "GBP C1 (poses)"
+    try:
+        plot_trajectories_indiv(eval_c1, out / "trajectories_indiv.png", scene, run_dir)
+    finally:
+        style["label"] = old_label
+    write_estimate_npz(result, est_c1, est_a, out / "estimate.npz")
+
+    comm = result["comm"]
+    kinds = [fn.kind for fn in graph.factors]
+    summary = {
+        "poses": summarize_poses(rows),
+        "ate_mean": {"gbp_c1": mean_ate(eval_c1), "gbp_phase_a": mean_ate(eval_a), "cslam": mean_ate(cslam)},
+        "comparable_to_cslam": comparable,
+        "graph": {
+            "n_rovers": len(data.streams),
+            "n_keyframes": len(result["keyframes"]),
+            "keyframe_step": int(result["step"]),
+            "n_variables": len(graph.variables),
+            "n_odometry_nodes": kinds.count("odom"),
+            "n_sighting_nodes": kinds.count("obs"),
+            "n_sightings": len(result["observations"]),
+        },
+        "gbp": {
+            "gn_steps": len(result["history"]),
+            "gn_converged": len(result["history"]) < gbp_kwargs["outer"],
+            "inner_iterations": [int(i) for i in result["iterations"]],
+            "messages_sent": int(sum(comm.sent.values())),
+            "messages_dropped": int(comm.dropped),
+            "runtime_s": round(float(result["t_gbp_s"]), 2),
+        },
+        "reference": {"runtime_s": round(float(result["t_ref_s"]), 2)},
+    }
+    (out / "summary.yaml").write_text(yaml.safe_dump(summary, sort_keys=False))
+    sessions.write_manifest(out, run=run_dir.name, created=datetime.now().isoformat(timespec="seconds"),
+                            backend="gbp_poses", stage="C1", odom="gt_drift", cslam_session=cslam_session.name,
+                            drift=drift, observations=obs_kwargs,
+                            gbp={**gbp_kwargs, "prior_sigma": PRIOR_SIGMA, "weak_prior_sigma": WEAK_PRIOR_SIGMA},
+                            c1={**c1_kwargs, "keyframe_step": int(result["step"])})
+
+    print(yaml.safe_dump(summary, sort_keys=False))
+    print(f"wrote {out}")
+
+
+#####################################
+## CLI                             ##
+#####################################
+
+
+def c1_kwargs_of(args) -> dict:
+    """The C1-specific settings, as stored in session.yaml."""
+    return {k: getattr(args, k) for k in C1_KEYS}
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    parser.add_argument("run", type=Path, help="multi_rover_setup run folder")
+    parser.add_argument("--cslam-session", type=Path, required=True,
+                        help="gt_drift cslam session of the same run (drift settings + keyframes to compare at)")
+    parser.add_argument("--sigma-px", type=float, default=2.0, help="pixel noise σ [px]")
+    parser.add_argument("--range-rel", type=float, default=0.02, help="range noise σ, relative part")
+    parser.add_argument("--range-abs", type=float, default=0.05, help="range noise σ, absolute part [m]")
+    parser.add_argument("--every-s", type=float, default=1.0, help="one observation frame (= keyframe) every N seconds")
+    parser.add_argument("--seed", type=int, default=0, help="observation-noise seed (and Comm seed)")
+    parser.add_argument("--no-drift", action="store_true",
+                        help="drift-free odometry (sanity check; cslam's ATE is then not comparable)")
+    parser.add_argument("--no-bias", action="store_true",
+                        help="yaw bias 0, random drift kept: the odometry model is exact (NEES ≈ 6 check)")
+    parser.add_argument("--bias-mode", choices=("ignore", "inflate"), default="ignore",
+                        help="how the odometry covariance treats the yaw bias")
+    parser.add_argument("--odom-floor-rad", type=float, default=1e-4, help="odometry covariance floor, rotation [rad]")
+    parser.add_argument("--odom-floor-m", type=float, default=1e-3, help="odometry covariance floor, translation [m]")
+    parser.add_argument("--max-s", type=float, default=None, help="pose graph over the first N seconds only")
+    parser.add_argument("--outer", type=int, default=20, help="max Gauss-Newton steps")
+    parser.add_argument("--inner", type=int, default=2000, help="max GBP iterations per step")
+    parser.add_argument("--tol", type=float, default=1e-8,
+                        help="inner loop stops below this belief change (1e-10 is not reached on recorded data)")
+    parser.add_argument("--step-tol", type=float, default=1e-8)
+    parser.add_argument("--damping", type=float, default=0.0)
+    parser.add_argument("--drop-prob", type=float, default=0.0, help="message drop probability")
+    parser.add_argument("--label", help="suffix of the result folder (letters, digits, '-', '.')")
+    parser.add_argument("--out-root", type=Path, default=None, help="result folder root (default <run>/gbp)")
+
+    evaluate_phase_c(parser.parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()
