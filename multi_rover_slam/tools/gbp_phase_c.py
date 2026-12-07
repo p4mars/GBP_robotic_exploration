@@ -10,11 +10,14 @@ Usage (from multi_rover_slam/):
     python3 tools/gbp_phase_c.py <run> --cslam-session <run>/slam/<gt session>
     python3 tools/gbp_phase_c.py <run> --cslam-session ... --no-bias --label nobias   # consistency check
     python3 tools/gbp_phase_c.py <run> --cslam-session ... --max-s 10 --label smoke   # quick run
+    python3 tools/gbp_phase_c.py <run> --cslam-session ... --reference-only --no-bias # noise-model check (s)
 
 Outputs: <run>/gbp/<yy-mm-dd_HH-MM>_gt_gbpC1[_<label>]/
     session.yaml, poses.csv, ate.csv, summary.yaml, trajectories_indiv.png, estimate.npz,
     trajectories.csv, covariances.csv, events.csv, alignment.csv (gbp.results), convergence.csv,
-    errors_over_time.png, consistency.png, convergence.png (gbp.plots)
+    errors_over_time.png, consistency.png, convergence.png (gbp.plots);
+    with --diagnose: factor_consistency_odometry.csv, factor_consistency_sightings.csv, pose_consistency.csv
+    --reference-only: <run>/gbp/<yy-mm-dd_HH-MM>_gt_refC1[_<label>]/ with only the reference and diagnostics
 """
 
 from __future__ import annotations
@@ -36,7 +39,10 @@ from cslam_bridge import evaluate as ev_mod  # noqa: E402
 from cslam_bridge import session as sessions  # noqa: E402
 from cslam_bridge.evaluate import evaluate, plot_trajectories_indiv, write_ate_csv  # noqa: E402
 from gbp import gbp as gbp_a  # noqa: E402   Phase A's loop, used as initializer
-from gbp.data import keyframe_step, load  # noqa: E402
+from gbp.consistency import (  # noqa: E402
+    odometry_consistency, pose_consistency, sighting_consistency, summarize_consistency, true_target_offsets,
+)
+from gbp.data import keyframe_step, load, read_base_poses  # noqa: E402
 from gbp import plots  # noqa: E402
 from gbp import results as results_csv  # noqa: E402
 from gbp.evaluation import pose_ground_truth, pose_metrics, rover_trajectories, summarize_poses, tangent_error  # noqa: E402
@@ -89,12 +95,15 @@ def select_keyframes(n_frames: int, step: int, max_s: float | None = None) -> np
     return frames
 
 
-def run_once(run_dir: Path, drift: dict, obs_kwargs: dict, gbp_kwargs: dict, c1_kwargs: dict) -> dict:
+def run_once(run_dir: Path, drift: dict, obs_kwargs: dict, gbp_kwargs: dict, c1_kwargs: dict,
+             with_gbp: bool = True) -> dict:
     """Load → Phase A frames → C1 pose graph → GBP → Gauss-Newton reference, plus the ground truth.
 
     The reference solves a copy of the graph taken before GBP, so both start from the same Phase A poses.
     With ``max_s`` the pose graph (and its sightings) stops early; Phase A still uses the whole run.
+    With ``with_gbp=False`` GBP is skipped (reference-only diagnostics) and the GBP entries are None.
     """
+    marker = obs_kwargs.get("marker", "world")
     data = load(run_dir, **drift, **obs_kwargs)
     F_init, F_A = phase_a_frames(data)
 
@@ -113,18 +122,21 @@ def run_once(run_dir: Path, drift: dict, obs_kwargs: dict, gbp_kwargs: dict, c1_
     comm = gbp_a.Comm(drop_prob=gbp_kwargs["drop_prob"], seed=obs_kwargs["seed"])
     history: list = []
     iterations: list = []
-    t0 = time.perf_counter()
-    X_gbp = np.array(run_gbp(graph, comm=comm, history=history, iterations=iterations,
-                             **{k: gbp_kwargs[k] for k in RUN_KEYS if k in gbp_kwargs}))
-    t_gbp = time.perf_counter() - t0
-    cov_gbp = np.array([v.belief.cov() for v in graph.variables])
+    X_gbp = cov_gbp = None
+    t_gbp = 0.0
+    if with_gbp:
+        t0 = time.perf_counter()
+        X_gbp = np.array(run_gbp(graph, comm=comm, history=history, iterations=iterations,
+                                 **{k: gbp_kwargs[k] for k in RUN_KEYS if k in gbp_kwargs}))
+        t_gbp = time.perf_counter() - t0
+        cov_gbp = np.array([v.belief.cov() for v in graph.variables])
 
     t0 = time.perf_counter()
     X_ref, cov_ref = gauss_newton_reference(graph_ref)
     t_ref = time.perf_counter() - t0
 
     X_true = pose_ground_truth(graph, [s.poses for s in data.streams], data.gt_frames[0])
-    return dict(data=data, observations=observations, keyframes=keyframes, step=step,
+    return dict(data=data, marker=marker, observations=observations, keyframes=keyframes, step=step,
                 F_init=F_init, F_A=F_A, graph=graph, comm=comm, history=history, iterations=iterations,
                 X_init=X_init, X_gbp=X_gbp, X_ref=np.array(X_ref), X_true=X_true,
                 cov_gbp=cov_gbp, cov_ref=np.asarray(cov_ref), t_gbp_s=t_gbp, t_ref_s=t_ref)
@@ -183,18 +195,91 @@ def write_estimate_npz(result: dict, est_c1: list[np.ndarray], est_a: list[np.nd
     np.savez_compressed(path, **arrays)
 
 
+def write_diagnostics(result: dict, run_dir: Path, out: Path) -> dict:
+    """Consistency diagnostics (gbp.consistency): factor residuals at the true poses and pose NEES split
+    into rotation and translation, for the reference and (if it ran) GBP.
+
+    Writes factor_consistency_odometry.csv, factor_consistency_sightings.csv, pose_consistency.csv and
+    returns the consistency block of summary.yaml.
+    """
+    graph, data, X_true = result["graph"], result["data"], result["X_true"]
+    base = read_base_poses(run_dir, len(data.streams))
+    marker = result["marker"]
+    offsets_true = [true_target_offsets(s.poses, b, marker=marker) for s, b in zip(data.streams, base)]
+
+    odom_rows = odometry_consistency(graph, X_true)
+    sight_rows = sighting_consistency(graph, X_true, offsets_true)
+    estimates = {"ref": (result["X_ref"], result["cov_ref"])}
+    if result["X_gbp"] is not None:
+        estimates["gbp"] = (result["X_gbp"], result["cov_gbp"])
+    pose_rows = pose_consistency(graph, X_true, estimates)
+
+    for rows, name in ((odom_rows, "factor_consistency_odometry.csv"),
+                       (sight_rows, "factor_consistency_sightings.csv"),
+                       (pose_rows, "pose_consistency.csv")):
+        if rows:
+            write_rows(rows, out / name)
+    return summarize_consistency(odom_rows, sight_rows, pose_rows, list(estimates))
+
+
+def resolve_drift(args, cslam_session: Path) -> tuple[dict, bool]:
+    """Drift settings of the cslam session, changed by --no-drift / --no-bias; and whether the odometry
+    is still the cslam session's (only then its ATE is comparable)."""
+    drift = drift_of(cslam_session)
+    if args.no_drift:       # Phase A sanity check: no drift at all
+        return {k: 0.0 for k in drift}, False
+    if args.no_bias:        # consistency check: random drift only, so the odometry model is exact
+        drift["yaw_bias_deg_per_m"] = 0.0
+        return drift, False
+    return drift, True
+
+
+def evaluate_reference_only(args) -> None:
+    """--reference-only: build the C1 graph, solve it with the Gauss-Newton reference only (seconds instead of
+    the minutes GBP takes) and write the consistency diagnostics. For iterating on the noise model.
+
+    Output: <run>/gbp/<yy-mm-dd_HH-MM>_gt_refC1[_<label>]/ with session.yaml, summary.yaml and the
+    diagnostics CSVs of :func:`write_diagnostics`.
+    """
+    run_dir, cslam_session = args.run.resolve(), sessions.resolve_session(args.cslam_session)
+    drift, _ = resolve_drift(args, cslam_session)
+    obs_kwargs, c1_kwargs = obs_kwargs_c(args), c1_kwargs_of(args)
+    print(f"run {run_dir.name} (reference only), drift {drift}, obs {obs_kwargs}, c1 {c1_kwargs}", flush=True)
+
+    result = run_once(run_dir, drift, obs_kwargs, {"drop_prob": 0.0}, c1_kwargs, with_gbp=False)
+    out = new_result_dir(run_dir, args.label, suffix="gt_refC1", root=args.out_root)
+    graph = result["graph"]
+    kinds = [fn.kind for fn in graph.factors]
+    errors = [tangent_error(Xt, Xr) for Xt, Xr in zip(result["X_true"], result["X_ref"])]
+    summary = {
+        "consistency": write_diagnostics(result, run_dir, out),
+        "reference": {
+            "rot_ref_deg_mean": float(np.mean([e[0] for e in errors])),
+            "trans_ref_m_mean": float(np.mean([e[1] for e in errors])),
+            "runtime_s": round(float(result["t_ref_s"]), 2),
+        },
+        "graph": {"n_variables": len(graph.variables), "n_odometry_nodes": kinds.count("odom"),
+                  "n_sighting_nodes": kinds.count("obs"), "n_sightings": len(result["observations"]),
+                  "n_keyframes": len(result["keyframes"]), "keyframe_step": int(result["step"])},
+    }
+    (out / "summary.yaml").write_text(yaml.safe_dump(summary, sort_keys=False))
+    sessions.write_manifest(out, run=run_dir.name, created=datetime.now().isoformat(timespec="seconds"),
+                            backend="reference_poses", stage="C1", odom="gt_drift",
+                            cslam_session=cslam_session.name, drift=drift, observations=obs_kwargs,
+                            gbp={"prior_sigma": PRIOR_SIGMA, "weak_prior_sigma": WEAK_PRIOR_SIGMA},
+                            c1={**c1_kwargs, "keyframe_step": int(result["step"])})
+    print(yaml.safe_dump(summary, sort_keys=False))
+    print(f"wrote {out}")
+
+
 def evaluate_phase_c(args) -> None:
     """Run C1 on one recorded run and write a result session next to Phase A's (see module docstring)."""
+    if args.reference_only:
+        evaluate_reference_only(args)
+        return
     run_dir, cslam_session = args.run.resolve(), sessions.resolve_session(args.cslam_session)
-    drift = drift_of(cslam_session)
-    comparable = True
-    if args.no_drift:       # Phase A sanity check: no drift at all
-        drift = {k: 0.0 for k in drift}
-        comparable = False
-    elif args.no_bias:      # consistency check: random drift only, so the odometry model is exact
-        drift["yaw_bias_deg_per_m"] = 0.0
-        comparable = False
-    obs_kwargs, c1_kwargs = obs_kwargs_of(args), c1_kwargs_of(args)
+    drift, comparable = resolve_drift(args, cslam_session)
+    obs_kwargs, c1_kwargs = obs_kwargs_c(args), c1_kwargs_of(args)
     gbp_kwargs = {**gbp_kwargs_of(args), "schedule": args.schedule}
     print(f"run {run_dir.name}, drift {drift}, obs {obs_kwargs}, gbp {gbp_kwargs}, c1 {c1_kwargs}", flush=True)
     if not comparable:
@@ -259,6 +344,8 @@ def evaluate_phase_c(args) -> None:
         },
         "reference": {"runtime_s": round(float(result["t_ref_s"]), 2)},
     }
+    if args.diagnose:
+        summary["consistency"] = write_diagnostics(result, run_dir, out)
     (out / "summary.yaml").write_text(yaml.safe_dump(summary, sort_keys=False))
     sessions.write_manifest(out, run=run_dir.name, created=datetime.now().isoformat(timespec="seconds"),
                             backend="gbp_poses", stage="C1", odom="gt_drift", cslam_session=cslam_session.name,
@@ -309,6 +396,11 @@ def write_results(result: dict, cslam, est_c1: list[np.ndarray], est_a: list[np.
 #####################################
 
 
+def obs_kwargs_c(args) -> dict:
+    """Phase A's observation settings plus the sighting marker (C1 only; load() takes it)."""
+    return {**obs_kwargs_of(args), "marker": args.marker}
+
+
 def c1_kwargs_of(args) -> dict:
     """The C1-specific settings, as stored in session.yaml."""
     return {k: getattr(args, k) for k in C1_KEYS}
@@ -322,6 +414,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--sigma-px", type=float, default=2.0, help="pixel noise σ [px]")
     parser.add_argument("--range-rel", type=float, default=0.02, help="range noise σ, relative part")
     parser.add_argument("--range-abs", type=float, default=0.05, help="range noise σ, absolute part [m]")
+    parser.add_argument("--marker", choices=("body", "world"), default="body",
+                        help="sighting target: rigid on the rover body (sightings recomputed from GT), or the "
+                             "recorder's world-z target (median offset error, see docs/gbp_consistency_findings.md)")
     parser.add_argument("--every-s", type=float, default=1.0, help="one observation frame (= keyframe) every N seconds")
     parser.add_argument("--seed", type=int, default=0, help="observation-noise seed (and Comm seed)")
     parser.add_argument("--no-drift", action="store_true",
@@ -342,6 +437,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--drop-prob", type=float, default=0.0, help="message drop probability")
     parser.add_argument("--schedule", choices=("sweep", "flood"), default="sweep",
                         help="inner GBP step: sweeps along each chain + one exchange (C1b), or flooding")
+    parser.add_argument("--reference-only", action="store_true",
+                        help="skip GBP: Gauss-Newton reference + consistency diagnostics only (seconds, not minutes)")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="also write the consistency diagnostics (always on with --reference-only)")
     parser.add_argument("--label", help="suffix of the result folder (letters, digits, '-', '.')")
     parser.add_argument("--out-root", type=Path, default=None, help="result folder root (default <run>/gbp)")
 

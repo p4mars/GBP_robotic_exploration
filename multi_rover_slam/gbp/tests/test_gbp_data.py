@@ -243,3 +243,56 @@ if __name__ == "__main__":
         run_dir = RUN_DIR / run_folder,
         # n_rovers = int(run_folder.split("__")[1][0])
     )
+
+# ---------------------------------------------------------------- marker (consistency track N3)
+
+def test_marker_body_offset_is_constant_in_camera(base_poses, streams):
+    """A body-fixed marker stays put in the rover's own camera frame (camera rigid on the root);
+    the recorder's world-z target does not (it moves with pitch and roll)."""
+    for s, b in zip(streams, base_poses):
+        body = D.target_points_in_camera(s.poses, b, "body")
+        world = D.target_points_in_camera(s.poses, b, "world")
+        assert np.abs(body - np.median(body, axis=0)).max() < 1e-4             # < 0.1 mm
+        assert np.abs(world - np.median(world, axis=0)).max() > 5e-3            # several cm on this terrain
+        np.testing.assert_allclose(D.target_offset(s.poses, b, "world"), target_offset(s.poses, b), atol=1e-12)
+
+
+def test_marker_world_reproduces_csv_targets(base_poses, streams, truth):
+    """target_points(world) + project_target give back the recorder's exact (u, v, range)."""
+    pts = [D.target_points(b, "world") for b in base_poses]
+    errors = []
+    for (frame, i, j), z in list(truth.items())[::50]:
+        if not np.all(np.isfinite(z)):
+            continue
+        pred = D.project_target(streams[i].poses[frame], streams[i].K, pts[j][frame])
+        if pred is not None and z[2] > 0.5:
+            errors.append(np.abs(pred - z))
+    errors = np.array(errors)
+    assert len(errors) > 20
+    assert np.median(errors[:, :2]) < 0.1 and np.median(errors[:, 2]) < 2e-3    # csv rounding: 0.1 px, 1 mm
+
+
+def test_marker_body_load_is_exact_and_keeps_noise():
+    """load(marker="body"): with zero noise, sightings equal the projection of the body marker and the
+    constant offset o_j explains them to within numerical precision; with noise, the same standard-normal
+    draws as marker="world" (row for row), so only the exact part and the range-dependent sigma change."""
+    kw = dict(every_s=1.0, seed=0)
+    exact = D.load(RUN, marker="body", sigma_px=0.0, range_rel=0.0, range_abs=0.0, **kw)
+    for o in exact.observations[::25]:
+        X_i, X_j = exact.streams[o.observer].poses[o.frame], exact.streams[o.target].poses[o.frame]
+        point_w = (X_j @ np.append(exact.offsets[o.target], 1.0))[:3]
+        np.testing.assert_allclose(D.project_target(X_i, exact.streams[o.observer].K, point_w), o.z, atol=1e-3)
+
+    body, world = D.load(RUN, marker="body", **kw), D.load(RUN, marker="world", **kw)
+    exact_world = D.load(RUN, marker="world", sigma_px=0.0, range_rel=0.0, range_abs=0.0, **kw)
+    assert len(body.observations) == len(exact.observations)
+    if len(body.observations) == len(world.observations):      # no row dropped as behind the camera
+        for b, e, w, ew in list(zip(body.observations, exact.observations, world.observations,
+                                    exact_world.observations))[::25]:
+            # the same standard-normal draws, scaled by each row's sigma (the range sigma depends on the range)
+            np.testing.assert_allclose((b.z - e.z) / b.sigma, (w.z - ew.z) / w.sigma, atol=1e-6)
+
+
+def test_marker_rejects_unknown():
+    with pytest.raises(ValueError):
+        D.target_points(np.eye(4)[None], "nose")
