@@ -4,7 +4,7 @@ Layout of one run::
 
     <root>/<yy-mm-dd_HH-MM>__<n>R__<motion>__<sec>s/   (``snap`` instead of ``<sec>s`` for snapshots)
       scene.yaml  run.log  overview.png  trajectories.csv  observations.csv
-      cameras/<label>/{rgb,depth}/<frame>.{png,npy}  intrinsics.json  poses.csv
+      views_raw/<label>/{rgb,depth}/<frame>.{png,npy}  intrinsics.json  poses.csv   (RAW_VIEWS_DIR)
       videos/<label>.mp4
 """
 
@@ -30,6 +30,10 @@ LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 LATEST = "latest"
 
 logger = logging.getLogger(__name__)
+
+
+RAW_VIEWS_DIR = "views_raw"
+"""Folder of the raw camera frames in a run."""
 
 
 def run_tag(cfg: MultiRoverSetupCfg, duration_s: float | None = None) -> str:
@@ -201,7 +205,7 @@ class Recorder:
 
     def __init__(self, run_dir: Path, *, depth_format: str = "png16", workers: int = 4, max_pending: int = 64):
         self.run_dir = Path(run_dir)
-        self.cameras_dir = self.run_dir / "cameras"
+        self.views_dir = self.run_dir / RAW_VIEWS_DIR
         self.depth_format = depth_format
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mrs-writer")
         self._slots = threading.BoundedSemaphore(max_pending)
@@ -213,7 +217,7 @@ class Recorder:
         self.frame = 0
 
     def add_camera(self, label: str, *, intrinsics: np.ndarray, resolution: tuple[int, int], info: dict[str, Any]) -> Path:
-        cam_dir = self.cameras_dir / label
+        cam_dir = self.views_dir / label
         (cam_dir / "rgb").mkdir(parents=True, exist_ok=True)
         if self.depth_format != "none" and info.get("has_depth", True):
             (cam_dir / "depth").mkdir(exist_ok=True)
@@ -246,7 +250,7 @@ class Recorder:
         pos: np.ndarray,
         quat: np.ndarray,
     ) -> None:
-        cam_dir = self.cameras_dir / label
+        cam_dir = self.views_dir / label
         name = f"{self.frame:06d}"
         self._submit(_save_png, cam_dir / "rgb" / f"{name}.png", rgb)
         if depth is not None and self.depth_format != "none":
@@ -292,7 +296,7 @@ class Recorder:
     def encode_videos(self, fps: float) -> list[Path]:
         videos = []
         frames_by_cam = {
-            label: sorted((self.cameras_dir / label / "rgb").glob("*.png")) for label in self._camera_logs
+            label: sorted((self.views_dir / label / "rgb").glob("*.png")) for label in self._camera_logs
         }
         if not any(frames_by_cam.values()):
             return videos

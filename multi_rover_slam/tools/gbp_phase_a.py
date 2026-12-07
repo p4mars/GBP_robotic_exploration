@@ -29,7 +29,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # multi_rover_slam
 import numpy as np  # noqa: E402
 import yaml  # noqa: E402
 
-from cslam_bridge import evaluate as ev_mod  # noqa: E402
 from cslam_bridge import session as sessions  # noqa: E402
 from cslam_bridge.evaluate import (  # noqa: E402
     Evaluation,
@@ -37,7 +36,6 @@ from cslam_bridge.evaluate import (  # noqa: E402
     RobotTrack,
     anchor_to_first,
     evaluate,
-    plot_trajectories_indiv,
     transform_points,
     umeyama,
     write_ate_csv,
@@ -48,6 +46,7 @@ from gbp.gbp import Comm, GBPGraph, build_graph, run_gbp  # noqa: E402
 from gbp.init import initialize  # noqa: E402
 from gbp.lie import inv, log  # noqa: E402
 from gbp.reference import solve_reference  # noqa: E402
+from visualization.trajectories import plot_trajectories_indiv  # noqa: E402
 
 GBP_DIR = "gbp"
 NAME_FORMAT = "%y-%m-%d_%H-%M"
@@ -283,12 +282,7 @@ def evaluate_phase_a(args) -> None:
     gbp_eval = trajectory_eval(result, cslam)
     write_ate_csv(gbp_eval, out / "ate.csv")
     scene = yaml.safe_load((run_dir / "scene.yaml").read_text())
-    style = ev_mod._INDIV_STYLE["optimized"]
-    old_label, style["label"] = style["label"], "GBP Phase A (frames)"
-    try:
-        plot_trajectories_indiv(gbp_eval, out / "trajectories_indiv.png", scene, run_dir)
-    finally:
-        style["label"] = old_label
+    plot_trajectories_indiv(gbp_eval, out / "trajectories_indiv.png", scene, run_dir, method="phase_a")
 
     comm = result["comm"]
     others = rows[1:]

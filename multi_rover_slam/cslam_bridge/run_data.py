@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from multi_rover_setup.cameras import OVERSEER_LABEL, quat_xyzw_to_matrix
+from multi_rover_setup.recorder import RAW_VIEWS_DIR
 
 # Added to the simulation time so that no ROS stamp is zero (zero means "unset" to many nodes).
 STAMP_OFFSET_S = 1.0
@@ -46,9 +47,9 @@ def load_run(run_dir: str | Path) -> list[CameraStream]:
 
     The overseer camera has no depth and is skipped. One depth camera per rover is expected.
     """
-    cameras_dir = Path(run_dir) / "cameras"
+    views_dir = Path(run_dir) / RAW_VIEWS_DIR
     streams_by_rover: dict[int, Path] = {}
-    for cam_dir in sorted(cameras_dir.iterdir()):
+    for cam_dir in sorted(views_dir.iterdir()):
         info_path = cam_dir / "intrinsics.json"
         if not info_path.is_file() or not json.loads(info_path.read_text()).get("has_depth", False):
             continue
@@ -58,13 +59,13 @@ def load_run(run_dir: str | Path) -> list[CameraStream]:
             raise ValueError(f"{rover} has several depth cameras; cslam takes one per robot")
         streams_by_rover[index] = cam_dir
     if not streams_by_rover:
-        raise FileNotFoundError(f"No rover depth cameras under {cameras_dir}")
+        raise FileNotFoundError(f"No rover depth cameras under {views_dir}")
     return [_load_camera(cam_dir, robot_id) for robot_id, (_, cam_dir) in enumerate(sorted(streams_by_rover.items()))]
 
 
 def load_overseer(run_dir: str | Path) -> CameraStream:
     """The overseer (3rd-person) RGB camera; ``robot_id`` is -1 and ``depth`` is empty."""
-    cam_dir = Path(run_dir) / "cameras" / OVERSEER_LABEL
+    cam_dir = Path(run_dir) / RAW_VIEWS_DIR / OVERSEER_LABEL
     if not (cam_dir / "poses.csv").is_file():
         raise FileNotFoundError(f"No overseer camera in {cam_dir.parent} (recorded with `overseer.mode: off`?)")
     return _load_camera(cam_dir, robot_id=-1, require_depth=False)

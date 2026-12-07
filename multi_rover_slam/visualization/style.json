@@ -1,0 +1,43 @@
+{
+  "_doc": "Shared look of every figure and video (visualization.style). Linestyles: matplotlib names ('-', ':', '--', '-.') or [offset, [on, off, ...]] in points.",
+
+  "rovers": ["#ed3c33", "#c28781", "#bda918", "#668c22", "#0f6f2c", "#316f76", "#5b79cc", "#57498f", "#ab226e", "#5b225e"],
+
+  "highlight": "#1f2328",
+
+  "lines": {
+    "ground_truth": {"color": "#3d434b", "linestyle": "-", "linewidth": 0.6, "label": "ground truth"},
+    "odometry": {"color": "#8c8c8c", "linestyle": [0, [3.0, 2.0]], "linewidth": 0.8, "label": "odometry"},
+    "estimate": {"linewidth": 0.8}
+  },
+
+  "methods": {
+    "gbp_c1": {"label": "GBP", "linestyle": [0, [1.0, 1.6]], "color": "#0072b2", "marker": "D"},
+    "reference_c1": {"label": "GBP reference (centralized)", "linestyle": "-", "color": "#56b4e9", "marker": "+"},
+    "cslam": {"label": "SLAM", "linestyle": [0, [4.0, 2.0]], "color": "#cc3311", "marker": "o"},
+    "odometry": {"label": "odometry", "linestyle": [0, [3.0, 2.0]], "color": "#8c8c8c", "marker": "x", "grey": true},
+    "phase_a": {"label": "GBP (frames, deprecated)", "linestyle": [0, [1.0, 1.6]], "color": "#e69f00", "marker": "s"}
+  },
+
+  "factor_graph": {"linestyle": "-.", "linewidth": 0.5, "alpha": 0.1},
+
+  "figure": {
+    "dpi": 720,
+    "rc": {
+      "font.family": "serif",
+      "font.serif": ["STIXGeneral", "DejaVu Serif"],
+      "mathtext.fontset": "stix",
+      "font.size": 9,
+      "axes.linewidth": 0.6,
+      "axes.edgecolor": "0.25",
+      "axes.labelcolor": "0.15",
+      "xtick.color": "0.25",
+      "ytick.color": "0.25",
+      "xtick.direction": "in",
+      "ytick.direction": "in",
+      "xtick.major.width": 0.6,
+      "ytick.major.width": 0.6,
+      "legend.frameon": false
+    }
+  }
+}

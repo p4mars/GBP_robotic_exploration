@@ -28,7 +28,15 @@ from multi_rover_setup.layout import (  # noqa: E402
     yaw_from_quat_xyzw,
 )
 from multi_rover_setup.motion import MotionController  # noqa: E402
-from multi_rover_setup.recorder import Recorder, depth_to_png16, make_run_dir, rename_run_dir, run_tag, write_scene_yaml  # noqa: E402
+from multi_rover_setup.recorder import (  # noqa: E402
+    RAW_VIEWS_DIR,
+    Recorder,
+    depth_to_png16,
+    make_run_dir,
+    rename_run_dir,
+    run_tag,
+    write_scene_yaml,
+)
 from multi_rover_setup.terrain import TerrainHeightField  # noqa: E402
 
 
@@ -339,7 +347,7 @@ def test_recorder_writes_frames(tmp_path):
                     pos=np.zeros(3), quat=np.array([0, 0, 0, 1.0]))
     rec.next_frame()
     rec.close()
-    cam = tmp_path / "cameras" / "rover_0__front"
+    cam = tmp_path / RAW_VIEWS_DIR / "rover_0__front"
     from PIL import Image
 
     png = np.array(Image.open(cam / "depth" / "000000.png"))

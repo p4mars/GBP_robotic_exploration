@@ -1,4 +1,4 @@
-"""Isaac- and ROS-free tests: python3 -m pytest multi_rover_slam/overseer_viz/tests -q"""
+"""Overseer view, Isaac- and ROS-free: python3 -m pytest multi_rover_slam/visualization/tests -q"""
 
 import json
 import sys
@@ -11,14 +11,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # multi_rover_slam
 
 from cslam_bridge.run_data import load_overseer  # noqa: E402
 from multi_rover_setup.cameras import matrix_to_quat_xyzw  # noqa: E402
+from multi_rover_setup.recorder import RAW_VIEWS_DIR  # noqa: E402
 from multi_rover_setup.terrain import (  # noqa: E402
     TERRAIN_FILE,
     TerrainHeightField,
     load_terrain_geometry,
     save_terrain_geometry,
 )
-from overseer_viz.geometry import (  # noqa: E402
+from visualization.overseer.geometry import (  # noqa: E402
     convex_hull_2d,
+    fov_bands,
     fov_wedge,
     grid_lines,
     ground_ellipse,
@@ -77,6 +79,16 @@ def test_fov_wedge_opens_along_optical_axis():
     np.testing.assert_allclose(np.linalg.norm(w[1:-1, :2], axis=1), 2.0)
 
 
+def test_fov_bands_fade_out_at_the_range():
+    cam = np.eye(4)
+    cam[:3, :3] = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])  # optical z = world x
+    sectors, depth = fov_bands(cam, np.radians(90.0), 4.0, n_bands=8)
+    assert len(sectors) == 8 and np.all(np.diff(depth) > 0) and depth[-1] < 1.0
+    assert np.isclose(np.linalg.norm(sectors[-1][:, :2], axis=1).max(), 4.0)  # the last band ends at the range
+    alpha = 0.22 * (1.0 - depth)                                                   # FovLayer's opacity rule
+    assert alpha[0] > alpha[-1] > 0.0 and np.isclose(0.22 * (1.0 - 1.0), 0.0)
+
+
 def test_convex_hull_and_segments():
     hull = convex_hull_2d(np.array([[0, 0], [1, 0], [1, 1], [0, 1], [0.5, 0.5], [np.nan, 0]]))
     assert len(hull) == 5 and np.allclose(hull[0], hull[-1])
@@ -105,9 +117,9 @@ def _write_run(root: Path, n_frames: int = 4) -> Path:
     """Tiny run folder: 2 rovers, a nadir overseer, one observation per frame, flat terrain."""
     run = root / "run"
     rovers = ["rover_0", "rover_1"]
-    (run / "cameras" / "overseer" / "rgb").mkdir(parents=True)
+    (run / RAW_VIEWS_DIR / "overseer" / "rgb").mkdir(parents=True)
     info = {"width": 640, "height": 480, "K": K.tolist(), "has_depth": False}
-    (run / "cameras" / "overseer" / "intrinsics.json").write_text(json.dumps(info))
+    (run / RAW_VIEWS_DIR / "overseer" / "intrinsics.json").write_text(json.dumps(info))
     q = matrix_to_quat_xyzw(NADIR[:3, :3])
     lines = ["frame,step,time_s,x,y,z,qx,qy,qz,qw"]
     traj = ["frame,step,time_s,rover,x,y,z,qx,qy,qz,qw,cmd_v,cmd_w"]
@@ -115,15 +127,15 @@ def _write_run(root: Path, n_frames: int = 4) -> Path:
     for f in range(n_frames):
         t = 0.08 * f
         lines.append(f"{f},{2 * f},{t},0,0,10,{q[0]},{q[1]},{q[2]},{q[3]}")
-        (run / "cameras" / "overseer" / "rgb" / f"{f:06d}.png").write_bytes(b"")
+        (run / RAW_VIEWS_DIR / "overseer" / "rgb" / f"{f:06d}.png").write_bytes(b"")
         traj.append(f"{f},{2 * f},{t},rover_0,{0.1 * f},0,0,0,0,0,1,0,0")
         traj.append(f"{f},{2 * f},{t},rover_1,2,1,0,0,0,0.7071068,0.7071068,0,0")
         obs.append(f"{f},{2 * f},rover_0__front,rover_1,1,1,2.2,1,{f % 2}")
-    (run / "cameras" / "overseer" / "poses.csv").write_text("\n".join(lines) + "\n")
+    (run / RAW_VIEWS_DIR / "overseer" / "poses.csv").write_text("\n".join(lines) + "\n")
     (run / "trajectories.csv").write_text("\n".join(traj) + "\n")
     (run / "observations.csv").write_text("\n".join(obs) + "\n")
     for i, rover in enumerate(rovers):  # rover front cameras (with depth) looking along world x
-        cam = run / "cameras" / f"{rover}__front"
+        cam = run / RAW_VIEWS_DIR / f"{rover}__front"
         (cam / "rgb").mkdir(parents=True)
         (cam / "depth").mkdir()
         (cam / "intrinsics.json").write_text(json.dumps({**info, "has_depth": True}))
@@ -153,7 +165,7 @@ def test_load_overseer_without_depth(tmp_path):
 
 def test_run_data_and_render(tmp_path):
     pytest.importorskip("matplotlib")
-    from overseer_viz import OverseerFigure, RunData, make_layers
+    from visualization.overseer import OverseerFigure, RunData, make_layers
 
     data = RunData.load(_write_run(tmp_path))
     assert data.rovers == ["rover_0", "rover_1"] and np.isclose(data.fps, 12.5)
@@ -163,7 +175,7 @@ def test_run_data_and_render(tmp_path):
     np.testing.assert_allclose(data.heading(0)[1], (0.0, 1.0), atol=1e-6)  # rover_1 yawed 90°
     np.testing.assert_allclose(np.degrees(data.cam_hfov_rad), np.degrees(2 * np.arctan(320 / 500)))
 
-    figure = OverseerFigure(data, make_layers("wireframe", ("fov", "trails", "observations", "rovers")))
+    figure = OverseerFigure(data, make_layers("wireframe", ("fov", "ground_truth", "observations", "rovers")))
     image = figure.draw(3)
     assert image.shape == (480, 640, 3)
     assert (image < 250).any()  # something was drawn on the white background
@@ -174,7 +186,7 @@ def test_run_data_and_render(tmp_path):
 
 
 def test_missing_terrain_names_the_export_command(tmp_path):
-    from overseer_viz import RunData
+    from visualization.overseer import RunData
 
     run = _write_run(tmp_path)
     (run / TERRAIN_FILE).unlink()
@@ -182,68 +194,94 @@ def test_missing_terrain_names_the_export_command(tmp_path):
         RunData.load(run).require_terrain()
 
 
-def _write_gbp_result(root: Path, n_frames: int = 4, sigma: float = 0.1) -> Path:
-    """Minimal ``estimate.npz`` of ``tools/gbp_phase_a.py``: rover 1 driving along x, frames = identity."""
-    out = root / "gbp" / "result"
+GBP_SESSION = "26-12-07_12-00_gt_gbpC1_test"
+
+
+def _write_gbp_session(run: Path, sightings=((1, 0, 1), (2, 0, 1)), name: str = GBP_SESSION) -> Path:
+    """Minimal CSV results of a GBP session (gbp.results): gbp_c1 = ground truth, odometry drifting 0.1 m per
+    frame along each camera's x axis, a 2σ = 0.2 m belief per keyframe and the given (frame, a, b) sightings."""
+    from gbp import results as R
+
+    out = run / "gbp" / name
     out.mkdir(parents=True)
-    arrays = {"world_from_shared": np.eye(4), "labels": np.array(["rover_0__front", "rover_1__front"]),
-              "cov_gbp": np.stack([np.eye(6) * 1e-8, np.eye(6) * sigma**2]),
-              "gn_steps": 3,
-              "factor_frames": np.array([1, 2]), "factor_pairs": np.array([[0, 1], [0, 1]])}
-    for j in range(2):
-        odom = np.stack([np.eye(4)] * n_frames)
-        odom[:, 0, 3] = 0.1 * np.arange(n_frames)
-        odom[:, 1, 3] = 2.0 * j
-        arrays |= {f"frames_r{j}": np.arange(n_frames), f"odom_r{j}": odom, f"est_r{j}": odom, f"init_r{j}": odom}
-    np.savez(out / "estimate.npz", **arrays)
+    n = 4
+    frames, stamps = np.arange(n), 1.0 + 0.08 * np.arange(n)
+    cam_rot = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+    res = R.Results()
+    for rover in range(2):
+        gt = np.stack([np.eye(4)] * n)
+        gt[:, :3, :3], gt[:, :3, 3] = cam_rot, (rover, 0.0, 0.3)
+        odom = np.stack([np.eye(4)] * n)
+        odom[:, 0, 3] = 0.1 * frames
+        res.tracks += [R.Track("gbp_c1", rover, frames, frames, stamps, gt, gt),
+                       R.Track("odometry", rover, frames, frames, stamps, odom, gt, in_shared_map=False)]
+        res.covariances[("gbp_c1", rover)] = (frames, np.stack([np.eye(6) * 0.01] * n), gt)
+        res.alignments[("odometry", rover, "rover_anchor")] = gt[0] @ np.linalg.inv(odom[0])
+    for mode in ("umeyama", "anchor"):
+        res.alignments[("gbp_c1", R.ALL_ROVERS, mode)] = np.eye(4)
+    res.events = [dict(stamp=1.0 + 0.08 * f, frame=f, type="sighting", rover_a=a, rover_b=b) for f, a, b in sightings]
+    R.write(res, out)
+    (out / "summary.yaml").write_text("gbp:\n  gn_steps: 3\n")
     return out
 
 
-def test_gbp_layer(tmp_path):
+def test_gbp_layer_draws_estimate_graph_and_flashes(tmp_path):
     pytest.importorskip("matplotlib")
-    from overseer_viz import OverseerFigure, RunData, make_layers
-    from overseer_viz.layers import GbpLayer
+    from visualization.overseer import OverseerFigure, RunData, make_layers
+    from visualization.overseer.layers import GbpLayer
 
-    data = RunData.load(_write_run(tmp_path))
-    result = _write_gbp_result(tmp_path)
-    layers = make_layers("wireframe", ("gbp", "rovers"), gbp=result, gbp_options={"show_init": True})
+    run = _write_run(tmp_path)
+    data = RunData.load(run)
+    session = _write_gbp_session(run)
+    layers = make_layers("wireframe", ("gbp", "beliefs", "rovers"), gbp=session)
     figure = OverseerFigure(data, layers)
     gbp = next(layer for layer in layers if isinstance(layer, GbpLayer))
+    assert gbp.method == "gbp_c1"
     figure.draw(2)
     x, y = gbp.lines[1].get_data()
-    assert len(x) == 3 and np.isfinite(x).all() and np.isfinite(y).all()  # frames 0..2 revealed
-    assert len(gbp.graph_lines.get_segments()) == 1  # one rover pair in the graph
-    assert len(gbp.flash_lines.get_segments()) == 2  # factors at frames 1 and 2, both still flashing
+    assert len(x) == 3 and np.isfinite(x).all() and np.isfinite(y).all()       # frames 0..2 revealed
+    assert len(gbp.graph_lines.get_segments()) == 2                            # sightings at frames 1 and 2
+    assert len(gbp.flash_lines.get_segments()) == 2                            # both still flashing
     np.testing.assert_allclose(gbp.flash_lines.get_colors()[1][:3], gbp.ctx.colors[0][:3])  # sender = observer r0
     gbp.flash_n = 1  # the synthetic run has only 4 frames
     figure.draw(3)
-    assert len(gbp.flash_lines.get_segments()) == 0 and len(gbp.graph_lines.get_segments()) == 1
-    assert any(h.get_label() == "GBP factor graph" for h in gbp.legend())
-    assert len(gbp.ellipse_lines[0].get_data()[0]) == 0  # rover 0 is the gauge: no ellipse
-    # Point x = (0, 2, 0) in rover 1's odometry frame, isotropic σ² = 0.01 on (rot, trans):
-    # translation gives σ² I, rotation adds σ² [x]× [x]×ᵀ = σ² diag(4, 0, 4) (lever arm).
-    np.testing.assert_allclose(gbp.position_cov(1, 0), np.diag([0.05, 0.01, 0.05]), atol=1e-12)
-    hud = layers[-1]
-    assert hud.text.get_text().endswith("frame 3   GN step 3")
-    assert len(figure.ax.get_legend().get_texts()) == 2  # rover colour legend: r0, r1
+    assert len(gbp.flash_lines.get_segments()) == 0 and len(gbp.graph_lines.get_segments()) == 2
+    labels = [h.get_label() for h in gbp.legend()]
+    assert labels[0] == "GBP" and "GBP factor graph" in labels and not any("Phase" in lab for lab in labels)
+    assert layers[-1].text.get_text().endswith("frame 3   GBP: 3 GN steps")
+    assert len(figure.ax.get_legend().get_texts()) == 2                         # rover legend: rover_0, rover_1
     assert len([a for a in figure.ax.artists if a.__class__.__name__ == "Legend"]) == 1  # the layer legend
+
+
+def test_latest_gbp_session_and_output_names(tmp_path):
+    from visualization.overseer import latest_gbp_session, output_stem
+
+    run = _write_run(tmp_path)
+    assert latest_gbp_session(run) is None
+    old = _write_gbp_session(run, name="26-12-06_09-00_gt_gbpC1_old")
+    new = _write_gbp_session(run, name="26-12-07_10-00_gt_gbpC1_new")
+    (run / "gbp" / "26-12-07_11-00_gt_gbpC1_running").mkdir()                  # no results yet: skipped
+    assert latest_gbp_session(run) == new and old != new
+    assert output_stem(Path("26-11-20_18-38_vo_gncfix"), None, new) == "overseer_vo_gncfix_gt_gbpC1_new"
 
 
 def test_odometry_layer_anchors_at_ground_truth(tmp_path):
     pytest.importorskip("matplotlib")
-    from overseer_viz import OverseerFigure, RunData, make_layers
-    from overseer_viz.layers import OdometryLayer
+    from visualization.overseer import OverseerFigure, RunData, make_layers
+    from visualization.overseer.layers import OdometryLayer
 
-    data = RunData.load(_write_run(tmp_path))
-    layers = make_layers("wireframe", ("odometry",), gbp=_write_gbp_result(tmp_path))
+    run = _write_run(tmp_path)
+    data = RunData.load(run)
+    layers = make_layers("wireframe", ("odometry",), gbp=_write_gbp_session(run))
     OverseerFigure(data, layers).draw(2)
     odo = next(layer for layer in layers if isinstance(layer, OdometryLayer))
-    rover, _, positions = odo.tracks[1]
-    np.testing.assert_allclose(positions[0], data.cam_pose[0, rover][:3, 3])  # starts at the GT camera
+    _, positions = odo.tracks[1]
+    np.testing.assert_allclose(positions[0], data.cam_pose[0, 1][:3, 3])        # starts at the GT camera
     # Odometry increments (0.2 m along the first camera's x) are kept, rotated into the world by the GT camera.
-    np.testing.assert_allclose(positions[2] - positions[0], data.cam_pose[0, rover][:3, :3] @ (0.2, 0.0, 0.0),
-                               atol=1e-12)
-    assert len(odo.lines[1].get_data()[0]) == 3  # frames 0..2 revealed
+    np.testing.assert_allclose(positions[2] - positions[0], data.cam_pose[0, 1][:3, :3] @ (0.2, 0.0, 0.0),
+                               atol=1e-6)
+    x, _ = odo.lines.get_data()
+    assert np.isfinite(x).sum() == 6                                            # 3 points per rover, one artist
     with pytest.raises(ValueError, match="odometry"):
         make_layers("wireframe", ("odometry",))
     with pytest.raises(ValueError, match="gbp"):
@@ -252,15 +290,12 @@ def test_odometry_layer_anchors_at_ground_truth(tmp_path):
 
 def test_legends_skip_absent_factors_and_loop_closures(tmp_path):
     pytest.importorskip("matplotlib")
-    from overseer_viz import OverseerFigure, RunData, make_layers
-    from overseer_viz.layers import STYLES, GbpLayer, SlamLayer, ViewContext
+    from visualization.overseer import OverseerFigure, RunData, make_layers
+    from visualization.overseer.layers import STYLES, GbpLayer, SlamLayer, ViewContext
 
-    data = RunData.load(_write_run(tmp_path))
-    result = _write_gbp_result(tmp_path)
-    npz = dict(np.load(result / "estimate.npz"))
-    npz |= {"factor_frames": np.zeros(0, dtype=int), "factor_pairs": np.zeros((0, 2), dtype=int)}
-    np.savez(result / "estimate.npz", **npz)
-    layers = make_layers("wireframe", ("gbp",), gbp=result)
+    run = _write_run(tmp_path)
+    data = RunData.load(run)
+    layers = make_layers("wireframe", ("gbp",), gbp=_write_gbp_session(run, sightings=()))
     OverseerFigure(data, layers).draw(2)
     gbp = next(layer for layer in layers if isinstance(layer, GbpLayer))
     assert not any("factor" in h.get_label() for h in gbp.legend())
@@ -272,3 +307,18 @@ def test_legends_skip_absent_factors_and_loop_closures(tmp_path):
     slam.lc_times = np.array([1.0, 2.0])
     lc = [h for h in slam.legend() if "loop closure" in h.get_label()]
     assert lc[0].get_label().endswith("(2)") and lc[0].get_marker() == "o" and lc[0].get_linestyle() == "None"
+    assert lc[0].get_markeredgecolor() == STYLES["light"].highlight
+
+
+def test_ground_truth_layer_is_one_fine_dark_grey_line(tmp_path):
+    pytest.importorskip("matplotlib")
+    from visualization import style as S
+    from visualization.overseer import OverseerFigure, RunData, make_layers
+    from visualization.overseer.layers import GroundTruthLayer
+
+    data = RunData.load(_write_run(tmp_path))
+    layers = make_layers("wireframe", ("ground_truth",))
+    OverseerFigure(data, layers).draw(3)
+    gt = next(layer for layer in layers if isinstance(layer, GroundTruthLayer))
+    assert gt.lines.get_color() == S.line("ground_truth")["color"]
+    assert np.isfinite(gt.lines.get_data()[0]).sum() == 8                       # 4 frames × 2 rovers

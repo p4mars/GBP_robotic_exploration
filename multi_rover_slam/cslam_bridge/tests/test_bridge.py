@@ -26,8 +26,9 @@ from cslam_bridge.evaluate import (  # noqa: E402
 )
 from cslam_bridge import session as sessions  # noqa: E402
 from cslam_bridge.odometry import drifted_odometry  # noqa: E402
-from cslam_bridge.run_data import STAMP_OFFSET_S, load_run  # noqa: E402
+from cslam_bridge.run_data import STAMP_OFFSET_S, load_overseer, load_run  # noqa: E402
 from multi_rover_setup.cameras import matrix_to_quat_xyzw  # noqa: E402
+from multi_rover_setup.recorder import RAW_VIEWS_DIR  # noqa: E402
 
 K = [[10.0, 0.0, 4.0], [0.0, 10.0, 3.0], [0.0, 0.0, 1.0]]
 
@@ -61,9 +62,9 @@ def _write_camera(cam_dir: Path, poses, has_depth=True):
 def run_dir(tmp_path):
     """Two rovers driving straight lines in opposite directions, plus an overseer without depth."""
     n = 10
-    _write_camera(tmp_path / "cameras" / "rover_0__front", [_pose(0.1 * k, 0.0, 0.0) for k in range(n)])
-    _write_camera(tmp_path / "cameras" / "rover_1__front", [_pose(2.0 - 0.1 * k, 1.0, np.pi) for k in range(n)])
-    _write_camera(tmp_path / "cameras" / "overseer", [_pose(0.0, 0.0, 0.0)], has_depth=False)
+    _write_camera(tmp_path / RAW_VIEWS_DIR / "rover_0__front", [_pose(0.1 * k, 0.0, 0.0) for k in range(n)])
+    _write_camera(tmp_path / RAW_VIEWS_DIR / "rover_1__front", [_pose(2.0 - 0.1 * k, 1.0, np.pi) for k in range(n)])
+    _write_camera(tmp_path / RAW_VIEWS_DIR / "overseer", [_pose(0.0, 0.0, 0.0)], has_depth=False)
     return tmp_path
 
 
@@ -75,6 +76,7 @@ def test_load_run_skips_overseer_and_offsets_stamps(run_dir):
     assert s.stamps[0] == pytest.approx(STAMP_OFFSET_S)
     np.testing.assert_allclose(s.poses[3], _pose(1.7, 1.0, np.pi), atol=1e-5)
     assert s.nearest(STAMP_OFFSET_S + 0.17) == 2
+    assert load_overseer(run_dir).label == "overseer" and not load_overseer(run_dir).depth
 
 
 def test_zero_drift_is_ground_truth_relative_to_start(run_dir):

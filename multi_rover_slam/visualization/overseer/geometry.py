@@ -85,6 +85,25 @@ def fov_wedge(cam_pose: np.ndarray, hfov_rad: float, range_m: float, n: int = 16
     return np.vstack((apex, arc, apex))
 
 
+def fov_bands(cam_pose: np.ndarray, hfov_rad: float, range_m: float, n_bands: int = 12,
+              n: int = 16) -> tuple[list[np.ndarray], np.ndarray]:
+    """The wedge of :func:`fov_wedge` cut into ``n_bands`` ring sectors of equal depth.
+
+    Returns the closed sectors ``(2n + 1, 3)`` from the camera outwards and each sector's relative
+    distance ``(n_bands,)`` (its mid radius / ``range_m``), for an opacity that fades with distance.
+    """
+    apex = np.asarray(cam_pose[:3, 3], dtype=float)
+    forward = np.asarray(cam_pose[:3, 2], dtype=float)[:2]
+    a = np.arctan2(forward[1], forward[0]) + np.linspace(-0.5 * hfov_rad, 0.5 * hfov_rad, n)
+    ring = np.stack((np.cos(a), np.sin(a)), axis=-1)
+    edges = np.linspace(0.0, range_m, n_bands + 1)
+    sectors = []
+    for r0, r1 in zip(edges[:-1], edges[1:]):
+        xy = np.vstack((ring * r1, ring[::-1] * r0, ring[:1] * r1)) + apex[:2]
+        sectors.append(np.column_stack((xy, np.full(len(xy), apex[2]))))
+    return sectors, 0.5 * (edges[:-1] + edges[1:]) / range_m
+
+
 def convex_hull_2d(points: np.ndarray) -> np.ndarray:
     """Closed counter-clockwise hull ``(K + 1, 2)`` of 2-D points (monotone chain); NaN rows are ignored."""
     pts = np.asarray(points, dtype=float).reshape(-1, 2)

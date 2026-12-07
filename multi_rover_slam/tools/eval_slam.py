@@ -27,9 +27,6 @@ from cslam_bridge.evaluate import (  # noqa: E402
     evaluate,
     loop_closure_errors,
     loop_closure_funnel,
-    plot_loop_closures,
-    plot_trajectories,
-    plot_trajectories_indiv,
     session_summary,
     vo_health,
     write_ate_csv,
@@ -37,6 +34,7 @@ from cslam_bridge.evaluate import (  # noqa: E402
     write_lc_funnel_csv,
     write_vo_health_csv,
 )
+from visualization.trajectories import plot_loop_closures, plot_trajectories, plot_trajectories_indiv  # noqa: E402
 
 
 def main() -> None:

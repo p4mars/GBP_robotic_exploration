@@ -15,7 +15,7 @@ Usage (from multi_rover_slam/):
 Outputs: <run>/gbp/<yy-mm-dd_HH-MM>_gt_gbpC1[_<label>]/
     session.yaml, poses.csv, ate.csv, summary.yaml, trajectories_indiv.png, estimate.npz,
     trajectories.csv, covariances.csv, events.csv, alignment.csv (gbp.results), convergence.csv,
-    errors_over_time.png, consistency.png, convergence.png (gbp.plots);
+    errors_over_time.png, consistency.png, convergence.png (visualization.gbp_plots);
     with --diagnose: factor_consistency_odometry.csv, factor_consistency_sightings.csv, pose_consistency.csv
     --reference-only: <run>/gbp/<yy-mm-dd_HH-MM>_gt_refC1[_<label>]/ with only the reference and diagnostics
 """
@@ -35,15 +35,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # multi_rover_slam
 import numpy as np  # noqa: E402
 import yaml  # noqa: E402
 
-from cslam_bridge import evaluate as ev_mod  # noqa: E402
 from cslam_bridge import session as sessions  # noqa: E402
-from cslam_bridge.evaluate import evaluate, plot_trajectories_indiv, write_ate_csv  # noqa: E402
+from cslam_bridge.evaluate import evaluate, write_ate_csv  # noqa: E402
 from gbp import gbp as gbp_a  # noqa: E402   Phase A's loop, used as initializer
 from gbp.consistency import (  # noqa: E402
     odometry_consistency, pose_consistency, sighting_consistency, summarize_consistency, true_target_offsets,
 )
 from gbp.data import keyframe_step, load, read_base_poses  # noqa: E402
-from gbp import plots  # noqa: E402
 from gbp import results as results_csv  # noqa: E402
 from gbp.evaluation import pose_ground_truth, pose_metrics, rover_trajectories, summarize_poses, tangent_error  # noqa: E402
 from gbp.export import gbp_results  # noqa: E402
@@ -52,6 +50,8 @@ from gbp.init import initialize  # noqa: E402
 from gbp.lie import inv  # noqa: E402
 from gbp.poses import build_pose_graph, keyframe_grid, run_gbp  # noqa: E402
 from gbp.reference import gauss_newton_reference  # noqa: E402
+from visualization import gbp_plots as plots  # noqa: E402
+from visualization.trajectories import plot_trajectories_indiv  # noqa: E402
 from gbp_phase_a import (  # noqa: E402   tools/ is on sys.path when run as a script
     drift_of, gbp_kwargs_of, mean_ate, new_result_dir, obs_kwargs_of, trajectory_eval_poses, write_rows,
 )
@@ -59,7 +59,7 @@ from gbp_phase_a import (  # noqa: E402   tools/ is on sys.path when run as a sc
 FPS = 12.5                  # recording rate; the same default as gbp.data.read_observations
 PRIOR_SIGMA = 1e-4          # gauge prior x_{0,0} = I (and Phase A's F_0 = I)
 WEAK_PRIOR_SIGMA = 10.0     # weak prior on every other rover's first pose (and Phase A frame)
-C1_KEYS = ("bias_mode", "odom_floor_rad", "odom_floor_m", "max_s")
+C1_KEYS = ("bias_mode", "bias_prior_deg_per_m", "odom_floor_rad", "odom_floor_m", "max_s")
 RUN_KEYS = ("outer", "inner", "tol", "damping", "step_tol", "schedule")   # gbp_kwargs that go to run_gbp
 
 
@@ -115,6 +115,7 @@ def run_once(run_dir: Path, drift: dict, obs_kwargs: dict, gbp_kwargs: dict, c1_
         bias_mode=c1_kwargs["bias_mode"],
         odom_floor=(c1_kwargs["odom_floor_rad"], c1_kwargs["odom_floor_m"]),
         prior_sigma=PRIOR_SIGMA, weak_prior_sigma=WEAK_PRIOR_SIGMA,
+        bias_prior_sigma=float(np.deg2rad(c1_kwargs.get("bias_prior_deg_per_m", 0.5))),
     )
     X_init = np.array([v.mean.copy() for v in graph.variables])
     graph_ref = copy.deepcopy(graph)                    # before GBP moves the means
@@ -132,11 +133,12 @@ def run_once(run_dir: Path, drift: dict, obs_kwargs: dict, gbp_kwargs: dict, c1_
         cov_gbp = np.array([v.belief.cov() for v in graph.variables])
 
     t0 = time.perf_counter()
-    X_ref, cov_ref = gauss_newton_reference(graph_ref)
+    bias_ref: dict = {}
+    X_ref, cov_ref = gauss_newton_reference(graph_ref, biases_out=bias_ref)
     t_ref = time.perf_counter() - t0
 
     X_true = pose_ground_truth(graph, [s.poses for s in data.streams], data.gt_frames[0])
-    return dict(data=data, marker=marker, observations=observations, keyframes=keyframes, step=step,
+    return dict(data=data, marker=marker, drift=drift, bias_ref=bias_ref, observations=observations, keyframes=keyframes, step=step,
                 F_init=F_init, F_A=F_A, graph=graph, comm=comm, history=history, iterations=iterations,
                 X_init=X_init, X_gbp=X_gbp, X_ref=np.array(X_ref), X_true=X_true,
                 cov_gbp=cov_gbp, cov_ref=np.asarray(cov_ref), t_gbp_s=t_gbp, t_ref_s=t_ref)
@@ -207,7 +209,8 @@ def write_diagnostics(result: dict, run_dir: Path, out: Path) -> dict:
     marker = result["marker"]
     offsets_true = [true_target_offsets(s.poses, b, marker=marker) for s, b in zip(data.streams, base)]
 
-    odom_rows = odometry_consistency(graph, X_true)
+    true_bias = [float(np.deg2rad(result["drift"].get("yaw_bias_deg_per_m", 0.0)))] * len(data.streams)
+    odom_rows = odometry_consistency(graph, X_true, true_bias)
     sight_rows = sighting_consistency(graph, X_true, offsets_true)
     estimates = {"ref": (result["X_ref"], result["cov_ref"])}
     if result["X_gbp"] is not None:
@@ -220,6 +223,30 @@ def write_diagnostics(result: dict, run_dir: Path, out: Path) -> dict:
         if rows:
             write_rows(rows, out / name)
     return summarize_consistency(odom_rows, sight_rows, pose_rows, list(estimates))
+
+
+def bias_summary(result: dict) -> list[dict] | None:
+    """Per rover yaw-bias estimates (bias_mode "variable", N4) against the truth of the drift model, in °/m:
+    reference and (if it ran) GBP mean and σ, and their 1-D NEES (honest mean 1). None without biases."""
+    graph = result["graph"]
+    if not graph.biases:
+        return None
+    truth = float(result["drift"].get("yaw_bias_deg_per_m", 0.0))
+    ref = result["bias_ref"]
+    rows = []
+    for i, bv in enumerate(graph.biases):
+        row = {"rover": bv.rover, "truth_deg_per_m": truth,
+               "prior_sigma_deg_per_m": float(np.degrees(bv.prior_sigma)),
+               "ref_mean_deg_per_m": float(np.degrees(ref["mean"][i])),
+               "ref_sigma_deg_per_m": float(np.degrees(np.sqrt(ref["var"][i]))),
+               "nees_ref": float((np.degrees(ref["mean"][i]) - truth) ** 2 / np.degrees(np.sqrt(ref["var"][i])) ** 2)}
+        if result["X_gbp"] is not None:
+            mean, var = float(np.degrees(bv.mean)), float(bv.belief.cov()[0, 0])
+            sigma = float(np.degrees(np.sqrt(var)))
+            row.update({"gbp_mean_deg_per_m": mean, "gbp_sigma_deg_per_m": sigma,
+                        "nees_gbp": float((mean - truth) ** 2 / sigma ** 2)})
+        rows.append(row)
+    return rows
 
 
 def resolve_drift(args, cslam_session: Path) -> tuple[dict, bool]:
@@ -253,6 +280,7 @@ def evaluate_reference_only(args) -> None:
     errors = [tangent_error(Xt, Xr) for Xt, Xr in zip(result["X_true"], result["X_ref"])]
     summary = {
         "consistency": write_diagnostics(result, run_dir, out),
+        "bias": bias_summary(result),
         "reference": {
             "rot_ref_deg_mean": float(np.mean([e[0] for e in errors])),
             "trans_ref_m_mean": float(np.mean([e[1] for e in errors])),
@@ -280,7 +308,11 @@ def evaluate_phase_c(args) -> None:
     run_dir, cslam_session = args.run.resolve(), sessions.resolve_session(args.cslam_session)
     drift, comparable = resolve_drift(args, cslam_session)
     obs_kwargs, c1_kwargs = obs_kwargs_c(args), c1_kwargs_of(args)
+    if args.schedule is None:   # local: exact per rover, needed for the bias variables; sweep otherwise (C1b)
+        args.schedule = "local" if args.bias_mode == "variable" else "sweep"
     gbp_kwargs = {**gbp_kwargs_of(args), "schedule": args.schedule}
+    if args.bias_mode == "variable" and args.schedule == "flood":
+        raise SystemExit("--bias-mode variable needs --schedule local (or sweep)")
     print(f"run {run_dir.name}, drift {drift}, obs {obs_kwargs}, gbp {gbp_kwargs}, c1 {c1_kwargs}", flush=True)
     if not comparable:
         print("note: odometry differs from the cslam session, its ATE is not comparable", flush=True)
@@ -300,12 +332,7 @@ def evaluate_phase_c(args) -> None:
     eval_a = trajectory_eval_poses(data, est_a, cslam)
     write_ate_csv(eval_c1, out / "ate.csv")
     scene = yaml.safe_load((run_dir / "scene.yaml").read_text())
-    style = ev_mod._INDIV_STYLE["optimized"]
-    old_label, style["label"] = style["label"], "GBP C1 (poses)"
-    try:
-        plot_trajectories_indiv(eval_c1, out / "trajectories_indiv.png", scene, run_dir)
-    finally:
-        style["label"] = old_label
+    plot_trajectories_indiv(eval_c1, out / "trajectories_indiv.png", scene, run_dir, method="gbp_c1")
     write_estimate_npz(result, est_c1, est_a, out / "estimate.npz")
     write_results(result, cslam, est_c1, est_a, out, gbp_kwargs.get("schedule", "flood"))
 
@@ -346,6 +373,8 @@ def evaluate_phase_c(args) -> None:
     }
     if args.diagnose:
         summary["consistency"] = write_diagnostics(result, run_dir, out)
+    if graph.biases:
+        summary["bias"] = bias_summary(result)
     (out / "summary.yaml").write_text(yaml.safe_dump(summary, sort_keys=False))
     sessions.write_manifest(out, run=run_dir.name, created=datetime.now().isoformat(timespec="seconds"),
                             backend="gbp_poses", stage="C1", odom="gt_drift", cslam_session=cslam_session.name,
@@ -370,7 +399,7 @@ def write_convergence_csv(result: dict, schedule: str, path: Path) -> None:
 
 def write_results(result: dict, cslam, est_c1: list[np.ndarray], est_a: list[np.ndarray], out: Path,
                   schedule: str) -> None:
-    """The common CSV results (gbp.results) of this session plus its figures (gbp.plots)."""
+    """The common CSV results (gbp.results) of this session plus its figures (visualization.gbp_plots)."""
     data, graph = result["data"], result["graph"]
     K = len(result["keyframes"])
     est_ref = rover_trajectories(graph, list(result["X_ref"]), data.odom)
@@ -423,8 +452,11 @@ def main(argv: list[str] | None = None) -> None:
                         help="drift-free odometry (sanity check; cslam's ATE is then not comparable)")
     parser.add_argument("--no-bias", action="store_true",
                         help="yaw bias 0, random drift kept: the odometry model is exact (NEES ≈ 6 check)")
-    parser.add_argument("--bias-mode", choices=("ignore", "inflate"), default="ignore",
-                        help="how the odometry covariance treats the yaw bias")
+    parser.add_argument("--bias-mode", choices=("ignore", "inflate", "variable"), default="ignore",
+                        help="how the odometry treats the yaw bias; variable: one bias unknown per rover (N4, "
+                             "sweep schedule only)")
+    parser.add_argument("--bias-prior-deg-per-m", type=float, default=0.5,
+                        help="σ of the zero-mean prior on each rover's yaw bias, with --bias-mode variable [°/m]")
     parser.add_argument("--odom-floor-rad", type=float, default=1e-4, help="odometry covariance floor, rotation [rad]")
     parser.add_argument("--odom-floor-m", type=float, default=1e-3, help="odometry covariance floor, translation [m]")
     parser.add_argument("--max-s", type=float, default=None, help="pose graph over the first N seconds only")
@@ -435,8 +467,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--step-tol", type=float, default=1e-8)
     parser.add_argument("--damping", type=float, default=0.0)
     parser.add_argument("--drop-prob", type=float, default=0.0, help="message drop probability")
-    parser.add_argument("--schedule", choices=("sweep", "flood"), default="sweep",
-                        help="inner GBP step: sweeps along each chain + one exchange (C1b), or flooding")
+    parser.add_argument("--schedule", choices=("sweep", "flood", "local"), default=None,
+                        help="inner GBP step: sweeps along each chain + one exchange (C1b, default), flooding, or "
+                             "an exact solve per rover + one exchange (N4; default with --bias-mode variable)")
     parser.add_argument("--reference-only", action="store_true",
                         help="skip GBP: Gauss-Newton reference + consistency diagnostics only (seconds, not minutes)")
     parser.add_argument("--diagnose", action="store_true",

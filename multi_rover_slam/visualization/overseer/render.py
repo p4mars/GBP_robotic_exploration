@@ -2,95 +2,130 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
 import numpy as np
 
+from .. import style as S
 from .data import RunData
 from .layers import (
+    GBP_METHODS,
     STYLES,
     BeliefLayer,
     ErrorLayer,
-    MethodLayer,
-    ResultsHudLayer,
     FovLayer,
     GbpLayer,
+    GroundTruthLayer,
     HudLayer,
-    OdometryLayer,
     Layer,
+    MethodLayer,
     ObservationLayer,
+    OdometryLayer,
     PhotoLayer,
+    ResultsHudLayer,
     RoverLayer,
     SlamLayer,
     Style,
-    TrailLayer,
     ViewContext,
     WireframeLayer,
-    rover_colors,
 )
 
 BACKGROUNDS = ("wireframe", "photo", "both")
-OVERLAYS = ("fov", "trails", "odometry", "slam", "gbp", "estimates", "errors", "beliefs", "observations", "rovers")
+OVERLAYS = ("fov", "ground_truth", "odometry", "slam", "gbp", "beliefs", "estimates", "errors", "observations",
+            "rovers")
+"""Overlay names in drawing order."""
+
+_SESSION_DATE = re.compile(r"^\d{2}-\d{2}-\d{2}_\d{2}-\d{2}_")
+
+
+def latest_gbp_session(run_dir: str | Path) -> Path | None:
+    """Newest folder in ``<run>/gbp/`` whose CSV results hold a GBP estimate (:data:`GBP_METHODS`), or None.
+
+    Folders are dated ``yy-mm-dd_HH-MM_...``, so the name order is the time order. Sessions still being
+    written (no ``trajectories.csv`` yet) and reference-only sessions without a GBP method are skipped
+    unless nothing else exists; then the newest one with any results is returned.
+    """
+    from gbp import results as R
+
+    root = Path(run_dir) / "gbp"
+    if not root.is_dir():
+        return None
+    candidates = sorted((p for p in root.iterdir() if p.is_dir() and not p.is_symlink() and R.has_results(p)),
+                        key=lambda p: p.name, reverse=True)
+    for session in candidates:
+        with open(session / R.TRAJECTORIES) as f:
+            methods = {line.split(",", 1)[0] for line in f}
+        if GBP_METHODS[0] in methods:
+            return session
+    return next((s for s in candidates if (s / R.TRAJECTORIES).stat().st_size), None)
+
+
+def output_stem(*sessions: Path | None) -> str:
+    """``overseer[_<session>...]`` with each session name stripped of its ``yy-mm-dd_HH-MM_`` prefix (the run
+    folder already dates the output)."""
+    names = [_SESSION_DATE.sub("", s.name) for s in sessions if s is not None]
+    return "_".join(["overseer", *names])
 
 
 def make_layers(
     background: str = "wireframe",
-    overlays: tuple[str, ...] | list[str] = ("fov", "trails", "observations", "rovers"),
+    overlays: tuple[str, ...] | list[str] = ("fov", "ground_truth", "observations", "rovers"),
     *,
     session: str | Path | None = None,
     gbp: str | Path | None = None,
-    gbp_options: dict | None = None,
-    grid_m: float = 0.5,
-    trail_s: float = 20.0,
-    fov_range_m: float = 4.0,
-    photo_alpha: float = 0.75,
     results: list[str | Path] | None = None,
     methods: list[str] | None = None,
     align: str = "umeyama",
     with_odometry: bool = False,
+    grid_m: float = 0.5,
+    trail_s: float | None = None,
+    fov_range_m: float = 4.0,
+    photo_alpha: float = 0.75,
 ) -> list[Layer]:
-    """Layers in drawing order: background, then overlays, then the time stamp."""
+    """Layers in drawing order: background, then overlays, then the HUDs.
+
+    ``session`` is a cslam session (``slam``, and ``odometry`` without a GBP session), ``gbp`` a GBP session
+    with CSV results (``gbp``, ``beliefs``, ``odometry``), ``results`` any sessions with CSV results for
+    ``estimates`` / ``errors``.
+    """
     if background not in BACKGROUNDS:
         raise ValueError(f"background must be one of {BACKGROUNDS}, got {background!r}")
     unknown = set(overlays) - set(OVERLAYS)
     if unknown:
         raise ValueError(f"Unknown overlays {sorted(unknown)}; choose from {OVERLAYS}")
-    if "slam" in overlays and session is None:
-        raise ValueError("The `slam` overlay needs a SLAM session")
     results = [Path(r) for r in (results or [])]
-    for name in ("estimates", "errors", "beliefs"):
-        if name in overlays and not results:
-            raise ValueError(f"The `{name}` overlay needs --results (a session folder with trajectories.csv)")
-    if "gbp" in overlays and gbp is None:
-        raise ValueError("The `gbp` overlay needs a GBP result folder (<run>/gbp/<result>)")
+    needs = {"slam": (session, "a SLAM session (--session)"), "gbp": (gbp, "a GBP session (--gbp)"),
+             "beliefs": (gbp, "a GBP session (--gbp)"), "odometry": (gbp or session, "a GBP or SLAM session"),
+             "estimates": (results or None, "--results"), "errors": (results or None, "--results")}
+    for name, (source, what) in needs.items():
+        if name in overlays and source is None:
+            raise ValueError(f"The `{name}` overlay needs {what}")
+
     layers: list[Layer] = []
     if background in ("photo", "both"):
         layers.append(PhotoLayer(alpha=1.0 if background == "photo" else photo_alpha))
     if background in ("wireframe", "both"):
         layers.append(WireframeLayer(grid_m=grid_m))
     factories = {
-        "fov": lambda: FovLayer(range_m=fov_range_m),
-        "trails": lambda: TrailLayer(trail_s=trail_s),
-        "odometry": lambda: OdometryLayer(gbp=gbp, session=session),
-        "slam": lambda: SlamLayer(session),
-        "gbp": lambda: GbpLayer(gbp, **(gbp_options or {})),
-        "observations": ObservationLayer,
-        "rovers": RoverLayer,
+        "fov": lambda: [FovLayer(range_m=fov_range_m)],
+        "ground_truth": lambda: [GroundTruthLayer(trail_s=trail_s)],
+        "odometry": lambda: [OdometryLayer(gbp=gbp, session=session)],
+        "slam": lambda: [SlamLayer(session)],
+        "gbp": lambda: [GbpLayer(gbp, align=align)],
+        "beliefs": lambda: [BeliefLayer(gbp, align=align)],
+        "estimates": lambda: [MethodLayer(r, methods=methods, align=align, with_odometry=with_odometry)
+                              for r in results],
+        "errors": lambda: [ErrorLayer(r, methods=methods, align=align) for r in results],
+        "observations": lambda: [ObservationLayer()],
+        "rovers": lambda: [RoverLayer()],
     }
     for name in OVERLAYS:
-        if name not in overlays:
-            continue
-        if name == "estimates":
-            layers += [MethodLayer(r, methods=methods, align=align, with_odometry=with_odometry) for r in results]
-        elif name == "errors":
-            layers += [ErrorLayer(r, methods=methods, align=align) for r in results]
-        elif name == "beliefs":
-            layers += [BeliefLayer(r, align=align) for r in results if (r / "covariances.csv").is_file()]
-        else:
-            layers.append(factories[name]())
+        if name in overlays:
+            layers += factories[name]()
     layers.append(HudLayer(gbp if "gbp" in overlays else None))
-    if results and any(n in overlays for n in ("estimates", "errors", "beliefs")):
+    if results and any(n in overlays for n in ("estimates", "errors")):
         layers.append(ResultsHudLayer(results, methods=methods, align=align))
     return layers
 
@@ -113,7 +148,7 @@ class OverseerFigure:
         ax.set_xlim(0, width)
         ax.set_ylim(height, 0)
         ax.set_axis_off()
-        ctx = ViewContext(data, self.style, rover_colors(len(data.rovers)))
+        ctx = ViewContext(data, self.style, S.rover_colors(len(data.rovers)))
         for layer in layers:
             layer.setup(ax, ctx)
         handles = list({h.get_label(): h for layer in layers for h in layer.legend()}.values())  # one per label
@@ -126,7 +161,9 @@ class OverseerFigure:
                 leg = ax.legend(handles=handles, loc="lower left", **box)
                 leg.set_zorder(20)
                 ax.add_artist(leg)  # a second ax.legend() would replace it otherwise
-            rovers = [Line2D([], [], color=c, linewidth=2.5, label=f"r{i}") for i, c in enumerate(ctx.colors)]
+            rovers = [Line2D([], [], linestyle="none", marker="o", markersize=7, markerfacecolor="none",
+                             markeredgecolor=c, markeredgewidth=1.6, label=f"rover_{i}")
+                      for i, c in enumerate(ctx.colors)]
             leg = ax.legend(handles=rovers, loc="lower right", ncol=1 if len(rovers) <= 9 else 2,
                             handlelength=1.5, **box)
             leg.set_zorder(20)
