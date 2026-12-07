@@ -13,6 +13,11 @@ Step 4: graph structures and build. One PoseVariable per (rover, keyframe), one 
 odometry segment (inside a rover) and per sighting group (between two rovers), a tight prior on rover 0's
 first pose (it defines the shared frame) and a weak one on every other rover's first pose. linearize()
 turns every node into a 12-D information-form Gaussian at the current means.
+
+Step 5: GBP by synchronous flooding (iterate). Step 8 (C1b): the sweep schedule (sweep_round): per
+rover a forward and a backward pass along the odometry chain, then one exchange over the sightings.
+Same fixed point, but information crosses a whole chain per round instead of one hop per iteration.
+run_gbp(schedule="flood" | "sweep") picks one.
 """
 
 from __future__ import annotations
@@ -407,15 +412,22 @@ def message_to(
     raise ValueError(f"variable {v_id} is not connected to this node (a={fn.a}, b={fn.b})")
 
 
+def _nodes(graph: PoseGraph, factor_ids) -> list[PairFactor]:
+    """graph.factors, or only the nodes with the given indices."""
+    return graph.factors if factor_ids is None else [graph.factors[fid] for fid in factor_ids]
+
+
 def send_variable_messages(
     graph: PoseGraph,
-    comm: Comm | None = None
+    comm: Comm | None = None,
+    factor_ids=None             # iterable of node indices; None = every node (flooding)
     ) -> None:
     """
-    Every node receives, from each of its two variables, "my belief minus what you told me".
+    Every node (or every node in factor_ids) receives, from each of its two variables,
+    "my belief minus what you told me".
     """
     V = graph.variables
-    for fn in graph.factors:
+    for fn in _nodes(graph, factor_ids):
         rover_a, rover_b = V[fn.a].rover, V[fn.b].rover
         fn.inbox_a = V[fn.a].belief - fn.msg_to_a       # always local (a owns the node)
         if not crosses_link(graph, fn)  or  comm is None  or  comm.deliver(src=rover_b, dst=rover_a):
@@ -426,14 +438,15 @@ def send_variable_messages(
 def send_factor_messages(
     graph: PoseGraph,
     damping: float = 0.0,
-    comm: Comm | None = None
+    comm: Comm | None = None,
+    factor_ids=None             # iterable of node indices; None = every node (flooding)
     ) -> None:
     """
-    Every node sends each of its variables a 6-D message: its own 12-D Gaussian plus what the
-    other variable told it, with the other variable integrated out.
+    Every node (or every node in factor_ids) sends each of its variables a 6-D message: its own 12-D
+    Gaussian plus what the other variable told it, with the other variable integrated out.
     """
     V = graph.variables
-    for fn in graph.factors:
+    for fn in _nodes(graph, factor_ids):
         rover_a, rover_b = V[fn.a].rover, V[fn.b].rover
 
         # to a: needs b's information; computed on rover a, stays there
@@ -502,6 +515,92 @@ def update_means(
         largest = max(largest, float(np.abs(d).max()))
     return largest
 
+# ====================================================================== Step 8 (C1b): sweep schedule
+
+def _belief_means(graph: PoseGraph) -> list[np.ndarray | None]:
+    """Current belief mean of every variable, None where the belief is not informative yet."""
+    return [v.belief.mean() if is_informative(v.belief) else None for v in graph.variables]
+
+
+def _set_message(graph: PoseGraph, fn: PairFactor, to_b: bool, new: Gaussian) -> None:
+    """Replace one factor-to-variable message and update that variable's belief incrementally
+    (belief += new - old), so the next node of the sweep already sees it."""
+    v = graph.variables[fn.b if to_b else fn.a]
+    old = fn.msg_to_b if to_b else fn.msg_to_a
+    v.belief = v.belief + new - old
+    if to_b:
+        fn.msg_to_b = new
+    else:
+        fn.msg_to_a = new
+
+
+def sweep_chain(
+    graph: PoseGraph,
+    chain: list[int],           # one rover's odometry node ids, k = 0 .. K-2 (graph.chains[i])
+    backward: bool,             # False: x_0 -> x_{K-1}; True: x_{K-1} -> x_0
+    damping: float = 0.0,
+    ) -> None:
+    """
+    One pass along a rover's odometry chain. Forward, node (k, k+1) takes x_k's current belief (minus
+    its own earlier message), sends to x_{k+1} and updates x_{k+1}'s belief at once, so information
+    travels the whole chain in one pass instead of one hop per flooding iteration. Odometry nodes stay
+    on their rover: no Comm.
+    """
+    nodes = [graph.factors[fid] for fid in (reversed(chain) if backward else chain)]
+    V = graph.variables
+    for fn in nodes:
+        if not backward:
+            fn.inbox_a = V[fn.a].belief - fn.msg_to_a
+            if fn.inbox_a.Lam.any():
+                new = factor_message(fn.linear, incoming=fn.inbox_a, to_first=False)
+                _set_message(graph, fn, to_b=True, new=damp(new, old=fn.msg_to_b, beta=damping))
+        else:
+            fn.inbox_b = V[fn.b].belief - fn.msg_to_b
+            if fn.inbox_b.Lam.any():
+                new = factor_message(fn.linear, incoming=fn.inbox_b, to_first=True)
+                _set_message(graph, fn, to_b=False, new=damp(new, old=fn.msg_to_a, beta=damping))
+
+
+def sweep_round(
+    graph: PoseGraph,
+    damping: float = 0.0,
+    comm: Comm | None = None
+    ) -> float:
+    """
+    One round of the C1b schedule: on every rover a forward and a backward sweep along its odometry
+    chain (exact on the chain, a tree), then one flooding exchange over all other nodes (sightings,
+    through Comm). Afterwards every belief is recomputed from prior + messages (no drift from the
+    incremental updates).
+
+    Returns the largest change of a belief mean over the round, or inf while any belief is not yet
+    informative (same contract as update_beliefs, so run_gbp can use either).
+    """
+    before = _belief_means(graph)
+    for chain in graph.chains:
+        sweep_chain(graph, chain, backward=False, damping=damping)
+        sweep_chain(graph, chain, backward=True, damping=damping)
+
+    in_chain = {fid for chain in graph.chains for fid in chain}
+    others = [fid for fid in range(len(graph.factors)) if fid not in in_chain]
+    send_variable_messages(graph, comm, others)
+    send_factor_messages(graph, damping, comm, others)
+
+    largest = 0.0
+    for v_id, v in enumerate(graph.variables):
+        new = v.prior.copy()
+        for fid in v.factor_ids:
+            new = new + message_to(graph.factors[fid], v_id)
+        v.belief = new
+        if not is_informative(new) or before[v_id] is None:
+            largest = np.inf
+        else:
+            largest = max(largest, float(np.abs(new.mean() - before[v_id]).max()))
+    return largest
+
+
+SCHEDULES = {"flood": iterate, "sweep": sweep_round}
+
+
 def run_gbp(
     graph: PoseGraph,
     outer: int = 20,                    # max Gauss-Newton steps
@@ -511,19 +610,24 @@ def run_gbp(
     step_tol: float = 1e-8,             # outer loop stops when update_means < step_tol
     comm: Comm | None = None,
     history: list | None = None,        # appended per GN step: [x̄_v (4,4) for every variable]
-    iterations: list | None = None,     # appended per GN step: inner iterations used (int)
+    iterations: list | None = None,     # appended per GN step: inner iterations (flood) or rounds (sweep)
+    schedule: str = "flood",            # "flood": iterate(); "sweep": sweep_round() (C1b)
 ) -> list[np.ndarray]:                  # final x̄_v, in variable order, (4,4) each
     """
-    Run Phase C.1
+    Gauss-Newton around GBP: linearize, run the inner loop until the beliefs stop changing, move the
+    means, repeat. schedule picks the inner step; both have the same fixed point.
     """
+    if schedule not in SCHEDULES:
+        raise ValueError(f"schedule must be one of {sorted(SCHEDULES)}, got {schedule!r}")
+    step_fn = SCHEDULES[schedule]
     for _ in range(outer):
         linearize(graph)
         for n_iter in range(1, inner + 1):
-            change = iterate(graph, damping, comm)
+            change = step_fn(graph, damping, comm)
             if change < tol:
                 break
         else:
-            print(f"run_gbp: inner loop not converged after {inner} iterations (last change {change:.3g})")
+            print(f"run_gbp: inner loop ({schedule}) not converged after {inner} steps (last change {change:.3g})")
         if iterations is not None: iterations.append(n_iter)
         step = update_means(graph)
         if history is not None: history.append([v.mean.copy() for v in graph.variables])

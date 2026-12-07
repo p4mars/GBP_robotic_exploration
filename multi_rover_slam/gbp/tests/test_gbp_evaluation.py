@@ -229,7 +229,7 @@ def test_driver_trajectory_eval_at_truth():
 # recorded run, poses.csv / summary.yaml report the gap. MAX_S = 10 s: the shortest cut on which the
 # reference still converges (at 5 s, rover 7's camera roll is too weakly observed and Gauss-Newton
 # oscillates).
-CAPPED_GBP = dict(outer=2, inner=50, tol=1e-8, damping=0.0, step_tol=1e-8, drop_prob=0.0)
+CAPPED_GBP = dict(outer=2, inner=50, tol=1e-8, damping=0.0, step_tol=1e-8, drop_prob=0.0, schedule="sweep")
 
 
 @pytest.fixture(scope="module")
@@ -304,6 +304,10 @@ def test_driver_writes_session(tmp_path):
     summary = yaml.safe_load((out / "summary.yaml").read_text())
     assert {"poses", "ate_mean", "comparable_to_cslam", "graph", "gbp", "reference"} <= set(summary)
     assert {"gbp_c1", "gbp_phase_a", "cslam"} <= set(summary["ate_mean"])
+    assert {"gbp_c1", "gbp_phase_a", "cslam"} <= set(summary["ate_mean_on_cslam_merged"])
+    assert summary["cslam_merged_rovers"] == [0]        # this gt session merged only rover 0
+    on_merged = summary["ate_mean_on_cslam_merged"]   # same rover set -> same odometry baseline
+    assert on_merged["gbp_c1"]["odometry_oracle_frames_m"] == pytest.approx(on_merged["cslam"]["odometry_oracle_frames_m"], rel=1e-4)
     assert summary["comparable_to_cslam"] is True
     assert summary["graph"]["n_variables"] == n_rovers * n_keyframes
 

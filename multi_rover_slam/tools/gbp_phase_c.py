@@ -49,7 +49,7 @@ FPS = 12.5                  # recording rate; the same default as gbp.data.read_
 PRIOR_SIGMA = 1e-4          # gauge prior x_{0,0} = I (and Phase A's F_0 = I)
 WEAK_PRIOR_SIGMA = 10.0     # weak prior on every other rover's first pose (and Phase A frame)
 C1_KEYS = ("bias_mode", "odom_floor_rad", "odom_floor_m", "max_s")
-RUN_KEYS = ("outer", "inner", "tol", "damping", "step_tol")   # gbp_kwargs that go to run_gbp
+RUN_KEYS = ("outer", "inner", "tol", "damping", "step_tol", "schedule")   # gbp_kwargs that go to run_gbp
 
 
 #####################################
@@ -110,7 +110,7 @@ def run_once(run_dir: Path, drift: dict, obs_kwargs: dict, gbp_kwargs: dict, c1_
     iterations: list = []
     t0 = time.perf_counter()
     X_gbp = np.array(run_gbp(graph, comm=comm, history=history, iterations=iterations,
-                             **{k: gbp_kwargs[k] for k in RUN_KEYS}))
+                             **{k: gbp_kwargs[k] for k in RUN_KEYS if k in gbp_kwargs}))
     t_gbp = time.perf_counter() - t0
     cov_gbp = np.array([v.belief.cov() for v in graph.variables])
 
@@ -128,6 +128,19 @@ def run_once(run_dir: Path, drift: dict, obs_kwargs: dict, gbp_kwargs: dict, c1_
 #####################################
 ## Outputs                         ##
 #####################################
+
+
+def eval_on(data, est_poses: list[np.ndarray], cslam, robot_ids: set[int]):
+    """:func:`trajectory_eval_poses` on a subset of rovers, with the joint Umeyama alignment refit on that
+    subset, so GBP and cslam are averaged over the same rovers and aligned the same way.
+
+    cslam's own numbers cover only the rovers it merged (on some runs only rover 0), while GBP covers all;
+    comparing means over different rover sets, or with an alignment fitted on more rovers, is not fair.
+    """
+    keep = [j for j, s in enumerate(data.streams) if s.robot_id in robot_ids]
+    sub = replace(data, streams=[data.streams[j] for j in keep], odom=[data.odom[j] for j in keep])
+    return trajectory_eval_poses(sub, [est_poses[j] for j in keep], cslam)
+
 
 
 def write_estimate_npz(result: dict, est_c1: list[np.ndarray], est_a: list[np.ndarray], path: Path) -> None:
@@ -175,7 +188,8 @@ def evaluate_phase_c(args) -> None:
     elif args.no_bias:      # consistency check: random drift only, so the odometry model is exact
         drift["yaw_bias_deg_per_m"] = 0.0
         comparable = False
-    obs_kwargs, gbp_kwargs, c1_kwargs = obs_kwargs_of(args), gbp_kwargs_of(args), c1_kwargs_of(args)
+    obs_kwargs, c1_kwargs = obs_kwargs_of(args), c1_kwargs_of(args)
+    gbp_kwargs = {**gbp_kwargs_of(args), "schedule": args.schedule}
     print(f"run {run_dir.name}, drift {drift}, obs {obs_kwargs}, gbp {gbp_kwargs}, c1 {c1_kwargs}", flush=True)
     if not comparable:
         print("note: odometry differs from the cslam session, its ATE is not comparable", flush=True)
@@ -205,9 +219,18 @@ def evaluate_phase_c(args) -> None:
 
     comm = result["comm"]
     kinds = [fn.kind for fn in graph.factors]
+    merged = sorted(int(t.robot_id) for t in cslam.tracks if t.merged and len(t.optimized))
+    if len(merged) < len(data.streams):
+        print(f"note: cslam merged only rovers {merged}; compare with ate_mean_on_cslam_merged", flush=True)
     summary = {
         "poses": summarize_poses(rows),
+        # all rovers for GBP; cslam's own numbers cover only the rovers it merged
         "ate_mean": {"gbp_c1": mean_ate(eval_c1), "gbp_phase_a": mean_ate(eval_a), "cslam": mean_ate(cslam)},
+        # like for like: every method averaged over the rovers cslam merged (use these to compare with cslam)
+        "cslam_merged_rovers": merged,
+        "ate_mean_on_cslam_merged": {"gbp_c1": mean_ate(eval_on(data, est_c1, cslam, set(merged))),
+                                     "gbp_phase_a": mean_ate(eval_on(data, est_a, cslam, set(merged))),
+                                     "cslam": mean_ate(cslam)},
         "comparable_to_cslam": comparable,
         "graph": {
             "n_rovers": len(data.streams),
@@ -221,7 +244,8 @@ def evaluate_phase_c(args) -> None:
         "gbp": {
             "gn_steps": len(result["history"]),
             "gn_converged": len(result["history"]) < gbp_kwargs["outer"],
-            "inner_iterations": [int(i) for i in result["iterations"]],
+            "schedule": gbp_kwargs.get("schedule", "flood"),
+            "inner_iterations": [int(i) for i in result["iterations"]],   # rounds with schedule sweep
             "messages_sent": int(sum(comm.sent.values())),
             "messages_dropped": int(comm.dropped),
             "runtime_s": round(float(result["t_gbp_s"]), 2),
@@ -269,12 +293,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--odom-floor-m", type=float, default=1e-3, help="odometry covariance floor, translation [m]")
     parser.add_argument("--max-s", type=float, default=None, help="pose graph over the first N seconds only")
     parser.add_argument("--outer", type=int, default=20, help="max Gauss-Newton steps")
-    parser.add_argument("--inner", type=int, default=2000, help="max GBP iterations per step")
+    parser.add_argument("--inner", type=int, default=2000, help="max GBP iterations (flood) or rounds (sweep) per step")
     parser.add_argument("--tol", type=float, default=1e-8,
                         help="inner loop stops below this belief change (1e-10 is not reached on recorded data)")
     parser.add_argument("--step-tol", type=float, default=1e-8)
     parser.add_argument("--damping", type=float, default=0.0)
     parser.add_argument("--drop-prob", type=float, default=0.0, help="message drop probability")
+    parser.add_argument("--schedule", choices=("sweep", "flood"), default="sweep",
+                        help="inner GBP step: sweeps along each chain + one exchange (C1b), or flooding")
     parser.add_argument("--label", help="suffix of the result folder (letters, digits, '-', '.')")
     parser.add_argument("--out-root", type=Path, default=None, help="result folder root (default <run>/gbp)")
 

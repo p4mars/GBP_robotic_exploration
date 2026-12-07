@@ -695,3 +695,77 @@ def test_loop_run_gbp_reaches_truth():
         P.update_means(graph)
     for v, m in zip(graph.variables, before):
         np.testing.assert_array_equal(v.mean, m)
+
+
+# ====================================================================== sweep (Step 8, C1b)
+#   python3 -m pytest gbp/tests/test_gbp_poses.py -q -k sweep
+
+def sweep_inner_loop(graph, tol=1e-12, max_rounds=2000):
+    """Sweep rounds until the beliefs stop changing; returns the number of rounds used."""
+    for n in range(1, max_rounds + 1):
+        if P.sweep_round(graph) < tol:
+            return n
+    raise AssertionError(f"sweep rounds did not converge in {max_rounds}")
+
+
+def test_sweep_chain_is_exact_in_one_round():
+    """A chain is a tree: one forward + backward sweep gives the exact marginals (means and covariances)
+    at once, where flooding needs K-1 iterations just to inform the last pose."""
+    _, graph = chain_graph()
+    P.linearize(graph)
+    change = P.sweep_round(graph)
+    assert change == np.inf                                   # beliefs were singular before the round
+    eta, Lam = joint_information(graph)
+    mu, cov = np.linalg.solve(Lam, eta), np.linalg.inv(Lam)
+    for v_id, v in enumerate(graph.variables):
+        s = slice(6 * v_id, 6 * v_id + 6)
+        np.testing.assert_allclose(v.belief.mean(), mu[s], atol=1e-9)
+        np.testing.assert_allclose(v.belief.cov(), cov[s, s], rtol=1e-6, atol=1e-14)
+    assert P.sweep_round(graph) < 1e-9                        # nothing left to change
+
+
+def test_sweep_loopy_matches_joint_solve_and_flooding():
+    """With sightings (loopy) the sweep schedule reaches the same means as the joint solve (= the
+    flooding fixed point), in far fewer rounds than flooding needs iterations; every belief is
+    prior + its messages afterwards."""
+    _, g_sweep = wrong_frames_graph()
+    _, g_flood = wrong_frames_graph()
+    P.linearize(g_sweep)
+    P.linearize(g_flood)
+    rounds = sweep_inner_loop(g_sweep)
+    iterations = inner_loop(g_flood)
+    assert rounds < iterations, (rounds, iterations)
+
+    eta, Lam = joint_information(g_sweep)
+    mu = np.linalg.solve(Lam, eta)
+    for v_id, (v, w) in enumerate(zip(g_sweep.variables, g_flood.variables)):
+        s = slice(6 * v_id, 6 * v_id + 6)
+        np.testing.assert_allclose(v.belief.mean(), mu[s], atol=1e-9)
+        np.testing.assert_allclose(v.belief.mean(), w.belief.mean(), atol=1e-9)
+        expected = v.prior.copy()
+        for fid in v.factor_ids:
+            expected = expected + P.message_to(g_sweep.factors[fid], v_id)
+        assert_gaussian_equal(v.belief, expected, atol=1e-9)
+
+
+def test_sweep_run_gbp_reaches_truth():
+    """run_gbp(schedule="sweep") reaches the true poses, also over a lossy radio; only sighting messages
+    use the radio; an unknown schedule is refused."""
+    gt, graph = wrong_frames_graph()
+    iterations = []
+    P.run_gbp(graph, schedule="sweep", iterations=iterations)
+    assert worst_pose_error(gt, graph) < 1e-6
+    assert all(n >= 1 for n in iterations)
+
+    gt, graph = wrong_frames_graph()
+    comm = Comm(drop_prob=0.3, seed=0)
+    P.run_gbp(graph, schedule="sweep", comm=comm)
+    assert worst_pose_error(gt, graph) < 1e-6
+    assert comm.dropped > 0
+    rovers = {(graph.variables[fn.a].rover, graph.variables[fn.b].rover) for fn in graph.factors
+              if fn.kind == "obs"}
+    for src, dst in comm.sent:                                # radio traffic only between sighting pairs
+        assert (min(src, dst), max(src, dst)) in rovers
+
+    with pytest.raises(ValueError):
+        P.run_gbp(graph, schedule="bogus")
