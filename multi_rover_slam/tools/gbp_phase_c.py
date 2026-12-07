@@ -12,7 +12,9 @@ Usage (from multi_rover_slam/):
     python3 tools/gbp_phase_c.py <run> --cslam-session ... --max-s 10 --label smoke   # quick run
 
 Outputs: <run>/gbp/<yy-mm-dd_HH-MM>_gt_gbpC1[_<label>]/
-    session.yaml, poses.csv, ate.csv, summary.yaml, trajectories_indiv.png, estimate.npz
+    session.yaml, poses.csv, ate.csv, summary.yaml, trajectories_indiv.png, estimate.npz,
+    trajectories.csv, covariances.csv, events.csv, alignment.csv (gbp.results), convergence.csv,
+    errors_over_time.png, consistency.png, convergence.png (gbp.plots)
 """
 
 from __future__ import annotations
@@ -35,7 +37,10 @@ from cslam_bridge import session as sessions  # noqa: E402
 from cslam_bridge.evaluate import evaluate, plot_trajectories_indiv, write_ate_csv  # noqa: E402
 from gbp import gbp as gbp_a  # noqa: E402   Phase A's loop, used as initializer
 from gbp.data import keyframe_step, load  # noqa: E402
-from gbp.evaluation import pose_ground_truth, pose_metrics, rover_trajectories, summarize_poses  # noqa: E402
+from gbp import plots  # noqa: E402
+from gbp import results as results_csv  # noqa: E402
+from gbp.evaluation import pose_ground_truth, pose_metrics, rover_trajectories, summarize_poses, tangent_error  # noqa: E402
+from gbp.export import gbp_results  # noqa: E402
 from gbp.factors import PriorFactor, build_factors  # noqa: E402
 from gbp.init import initialize  # noqa: E402
 from gbp.lie import inv  # noqa: E402
@@ -174,6 +179,7 @@ def write_estimate_npz(result: dict, est_c1: list[np.ndarray], est_a: list[np.nd
         arrays[f"x_gbp_r{j}"] = result["X_gbp"][ids]
         arrays[f"x_ref_r{j}"] = result["X_ref"][ids]
         arrays[f"cov_poses_r{j}"] = result["cov_gbp"][ids]
+        arrays[f"cov_ref_r{j}"] = result["cov_ref"][ids]
     np.savez_compressed(path, **arrays)
 
 
@@ -216,6 +222,7 @@ def evaluate_phase_c(args) -> None:
     finally:
         style["label"] = old_label
     write_estimate_npz(result, est_c1, est_a, out / "estimate.npz")
+    write_results(result, cslam, est_c1, est_a, out, gbp_kwargs.get("schedule", "flood"))
 
     comm = result["comm"]
     kinds = [fn.kind for fn in graph.factors]
@@ -261,6 +268,40 @@ def evaluate_phase_c(args) -> None:
 
     print(yaml.safe_dump(summary, sort_keys=False))
     print(f"wrote {out}")
+
+
+def write_convergence_csv(result: dict, schedule: str, path: Path) -> None:
+    """convergence.csv: per Gauss-Newton step the inner steps used and GBP's largest gap to the reference."""
+    rows = []
+    for g, (means, inner) in enumerate(zip(result["history"], result["iterations"])):
+        gaps = [tangent_error(X_ref, X) for X_ref, X in zip(result["X_ref"], means)]
+        rows.append(dict(gn_step=g + 1, inner=int(inner), schedule=schedule,
+                         gap_trans_max_m=max(e[1] for e in gaps), gap_rot_max_deg=max(e[0] for e in gaps)))
+    if rows:
+        write_rows(rows, path)
+
+
+def write_results(result: dict, cslam, est_c1: list[np.ndarray], est_a: list[np.ndarray], out: Path,
+                  schedule: str) -> None:
+    """The common CSV results (gbp.results) of this session plus its figures (gbp.plots)."""
+    data, graph = result["data"], result["graph"]
+    K = len(result["keyframes"])
+    est_ref = rover_trajectories(graph, list(result["X_ref"]), data.odom)
+    covs = {}
+    for j, stream in enumerate(data.streams):
+        ids = [graph.index[j, k] for k in range(K)]
+        covs[("gbp_c1", stream.robot_id)] = (result["keyframes"], result["cov_gbp"][ids])
+        covs[("reference_c1", stream.robot_id)] = (result["keyframes"], result["cov_ref"][ids])
+    res = gbp_results(data.streams, cslam, data.odom,
+                      {"phase_a": est_a, "gbp_c1": est_c1, "reference_c1": est_ref}, data.gt_frames[0], covs,
+                      [(o.frame, o.observer, o.target) for o in result["observations"]])
+    results_csv.write(res, out)
+    write_convergence_csv(result, schedule, out / "convergence.csv")
+    name = out.name
+    plots.errors_over_time(res, out / "errors_over_time.png", title=f"{name}: anchored position error")
+    plots.consistency(out / "poses.csv", out / "consistency.png", title=f"{name}: consistency")
+    if (out / "convergence.csv").is_file():
+        plots.convergence(out / "convergence.csv", out / "convergence.png", title=f"{name}: GBP vs reference")
 
 
 #####################################

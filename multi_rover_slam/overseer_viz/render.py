@@ -10,6 +10,10 @@ import numpy as np
 from .data import RunData
 from .layers import (
     STYLES,
+    BeliefLayer,
+    ErrorLayer,
+    MethodLayer,
+    ResultsHudLayer,
     FovLayer,
     GbpLayer,
     HudLayer,
@@ -27,7 +31,7 @@ from .layers import (
 )
 
 BACKGROUNDS = ("wireframe", "photo", "both")
-OVERLAYS = ("fov", "trails", "odometry", "slam", "gbp", "observations", "rovers")
+OVERLAYS = ("fov", "trails", "odometry", "slam", "gbp", "estimates", "errors", "beliefs", "observations", "rovers")
 
 
 def make_layers(
@@ -41,6 +45,10 @@ def make_layers(
     trail_s: float = 20.0,
     fov_range_m: float = 4.0,
     photo_alpha: float = 0.75,
+    results: list[str | Path] | None = None,
+    methods: list[str] | None = None,
+    align: str = "umeyama",
+    with_odometry: bool = False,
 ) -> list[Layer]:
     """Layers in drawing order: background, then overlays, then the time stamp."""
     if background not in BACKGROUNDS:
@@ -50,6 +58,10 @@ def make_layers(
         raise ValueError(f"Unknown overlays {sorted(unknown)}; choose from {OVERLAYS}")
     if "slam" in overlays and session is None:
         raise ValueError("The `slam` overlay needs a SLAM session")
+    results = [Path(r) for r in (results or [])]
+    for name in ("estimates", "errors", "beliefs"):
+        if name in overlays and not results:
+            raise ValueError(f"The `{name}` overlay needs --results (a session folder with trajectories.csv)")
     if "gbp" in overlays and gbp is None:
         raise ValueError("The `gbp` overlay needs a GBP result folder (<run>/gbp/<result>)")
     layers: list[Layer] = []
@@ -66,8 +78,20 @@ def make_layers(
         "observations": ObservationLayer,
         "rovers": RoverLayer,
     }
-    layers += [factories[name]() for name in OVERLAYS if name in overlays]
+    for name in OVERLAYS:
+        if name not in overlays:
+            continue
+        if name == "estimates":
+            layers += [MethodLayer(r, methods=methods, align=align, with_odometry=with_odometry) for r in results]
+        elif name == "errors":
+            layers += [ErrorLayer(r, methods=methods, align=align) for r in results]
+        elif name == "beliefs":
+            layers += [BeliefLayer(r, align=align) for r in results if (r / "covariances.csv").is_file()]
+        else:
+            layers.append(factories[name]())
     layers.append(HudLayer(gbp if "gbp" in overlays else None))
+    if results and any(n in overlays for n in ("estimates", "errors", "beliefs")):
+        layers.append(ResultsHudLayer(results, methods=methods, align=align))
     return layers
 
 
@@ -92,7 +116,7 @@ class OverseerFigure:
         ctx = ViewContext(data, self.style, rover_colors(len(data.rovers)))
         for layer in layers:
             layer.setup(ax, ctx)
-        handles = [h for layer in layers for h in layer.legend()]
+        handles = list({h.get_label(): h for layer in layers for h in layer.legend()}.values())  # one per label
         if legend:
             from matplotlib.lines import Line2D
 

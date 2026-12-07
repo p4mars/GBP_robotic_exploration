@@ -12,6 +12,8 @@ Usage (from the repo root):
     python3 multi_rover_slam/tools/overseer_view.py <run> --gbp <run>/gbp/latest --stills 700     # + GBP Phase A result
     python3 multi_rover_slam/tools/overseer_view.py <run> --session <run>/slam/<s> --gbp <run>/gbp/<r> --layers fov,odometry,slam,gbp,rovers
                                                                                   # GBP vs SLAM in one video
+    python3 multi_rover_slam/tools/overseer_view.py <run> --results <run>/gbp/<C1 result> --results <run>/slam/<gt session> \
+        --layers fov,estimates,beliefs,errors,rovers --stills 500                  # any methods from the CSV results
 
 Outputs: <run>/viz/overseer[_<session>][_<gbp>].mp4 and <run>/viz/overseer[_<session>][_<gbp>]_frame_<n>.png
 """
@@ -47,6 +49,14 @@ def main() -> None:
     parser.add_argument("--session", type=Path, help="cslam session folder (or a run folder: its newest session)")
     parser.add_argument("--gbp", type=Path, help="GBP Phase A result folder (<run>/gbp/<result> or <run>/gbp/latest)")
     parser.add_argument("--gbp-init", action="store_true", help="also draw the GBP initialization (faint)")
+    parser.add_argument("--results", type=Path, action="append", default=[],
+                        help="session folder with the common CSV results (trajectories.csv: GBP C1/Phase A "
+                             "result or cslam session); repeat to compare methods in one video")
+    parser.add_argument("--methods", help="comma-separated methods to draw from --results "
+                                          "(odometry, phase_a, gbp_c1, reference_c1, cslam; default: all but odometry)")
+    parser.add_argument("--align", choices=("umeyama", "anchor"), default="umeyama",
+                        help="world placement for every estimate: fitted as the joint ATE (default) or exact anchor")
+    parser.add_argument("--with-odometry", action="store_true", help="also draw the odometry method of --results")
     parser.add_argument("--frames", help="a:b[:step] frame range for the video (default: all)")
     parser.add_argument("--stills", type=int, nargs="+", default=[], help="frames to save as PNG")
     parser.add_argument("--layers", default=None,
@@ -67,9 +77,11 @@ def main() -> None:
 
     session = sessions.resolve_session(args.session) if args.session else None
     gbp = args.gbp.resolve() if args.gbp else None
+    results = [r.resolve() for r in args.results]
     if args.layers is None:
         overlays = [o for o in OVERLAYS if (o != "slam" or session is not None) and (o != "gbp" or gbp is not None)
-                    and (o != "odometry" or gbp is not None or session is not None)]
+                    and (o != "odometry" or gbp is not None or session is not None)
+                    and (o not in ("estimates", "beliefs") or results) and o != "errors"]
     else:
         overlays = [o.strip() for o in args.layers.split(",") if o.strip()]
 
@@ -77,10 +89,13 @@ def main() -> None:
     data = RunData.load(args.run)
     layers = make_layers(args.background, overlays, session=session, gbp=gbp,
                          gbp_options={"show_init": args.gbp_init}, grid_m=args.grid_m, trail_s=args.trail_s,
-                         fov_range_m=args.fov_range_m, photo_alpha=args.photo_alpha)
+                         fov_range_m=args.fov_range_m, photo_alpha=args.photo_alpha, results=results,
+                         methods=args.methods.split(",") if args.methods else None, align=args.align,
+                         with_odometry=args.with_odometry)
     figure = OverseerFigure(data, layers, args.style, legend=not args.no_legend)
 
-    name = "overseer" + (f"_{session.name}" if session is not None else "") + (f"_{gbp.name}" if gbp is not None else "")
+    name = "overseer" + (f"_{session.name}" if session is not None else "") + (f"_{gbp.name}" if gbp is not None else "") \
+        + "".join(f"_{r.name}" for r in results)
     video = args.out or data.run_dir / "viz" / f"{name}.mp4"
     for frame in args.stills:
         print(f"wrote {figure.save(frame, video.with_name(f'{video.stem}_frame_{frame:06d}'))}")

@@ -308,6 +308,8 @@ def evaluate_phase_a(args) -> None:
                             drift=drift, observations=obs_kwargs, gbp={**gbp_kwargs, "prior_sigma": PRIOR_SIGMA,
                                                        "weak_prior_sigma": WEAK_PRIOR_SIGMA})
 
+    from gbp.export import export_session  # noqa: E402   common CSV results (gbp.results)
+    export_session(out)
     print(yaml.safe_dump(summary, sort_keys=False))
     print(f"wrote {out}")
 

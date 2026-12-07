@@ -291,7 +291,9 @@ def test_driver_writes_session(tmp_path):
 
     out = (tmp_path / "latest").resolve()
     assert out.name.endswith("_gt_gbpC1_test")
-    for name in ("session.yaml", "poses.csv", "ate.csv", "summary.yaml", "trajectories_indiv.png", "estimate.npz"):
+    for name in ("session.yaml", "poses.csv", "ate.csv", "summary.yaml", "trajectories_indiv.png", "estimate.npz",
+                 "trajectories.csv", "covariances.csv", "events.csv", "alignment.csv", "convergence.csv",
+                 "errors_over_time.png", "consistency.png", "convergence.png"):
         assert (out / name).is_file(), name
 
     with open(out / "poses.csv", newline="") as f:
@@ -314,6 +316,15 @@ def test_driver_writes_session(tmp_path):
     manifest = sessions.read_manifest(out)
     assert manifest["backend"] == "gbp_poses"
     assert manifest["c1"]["max_s"] == MAX_S
+
+    from gbp import results as R
+
+    res = R.read(out)
+    assert res.methods() == ["odometry", "phase_a", "gbp_c1", "reference_c1"]
+    assert {m for m, _ in res.covariances} == {"gbp_c1", "reference_c1"}
+    assert len(res.events) == summary["graph"]["n_sightings"]
+    on_merged = summary["ate_mean_on_cslam_merged"]["gbp_c1"]
+    assert R.ate(res, "gbp_c1", {0})["anchored_m"] == pytest.approx(on_merged["optimized_anchored_m"], rel=1e-6)
 
     npz = np.load(out / "estimate.npz")
     n = npz["cov_gbp"].shape[0]

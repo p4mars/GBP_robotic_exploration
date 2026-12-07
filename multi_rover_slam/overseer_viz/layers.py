@@ -612,3 +612,250 @@ class HudLayer(Layer):
 
     def update(self, frame):
         self.text.set_text(f"t = {self.ctx.data.time_s[frame]:6.1f} s   frame {frame}{self.suffix}")
+
+
+##########################################################
+## Common CSV results (gbp.results): any method, fairly ##
+##########################################################
+#
+# These layers read only the session CSVs (trajectories / covariances / events / alignment.csv), so the
+# same code draws odometry, Phase A, GBP C1, the reference and Swarm-SLAM (docs/gbp_visualization_strategy.md,
+# section 3b). Every estimate is placed in the world with the same rule for all methods (``align``):
+# ``umeyama`` (as the joint-ATE metric) or ``anchor`` (exact, no fit); rovers a method never placed in its
+# shared map are drawn thin at their own first-point anchor (their estimate is odometry). Rover identity is
+# the rover colour, the method is told apart by linestyle and head marker (gbp.results.METHOD_STYLE).
+# All results are batch solutions: they are revealed over time, not what a rover knew at that time.
+
+ALIGN_MODES = ("umeyama", "anchor")
+
+
+def _rover_index(data: RunData) -> dict[int, int]:
+    """cslam robot id -> rover index of the overseer data (colours, ground truth)."""
+    return {cam.robot_id: data.rovers.index(cam.label.split("__", 1)[0]) for cam in data.cameras}
+
+
+def _load_results(result_dir: str | Path):
+    from gbp import results as R
+
+    result_dir = Path(result_dir)
+    if not R.has_results(result_dir):
+        raise FileNotFoundError(f"{result_dir} has no {R.TRAJECTORIES}; create it with "
+                                "`python3 -c \"from gbp.export import export_session; export_session('<dir>')\"` "
+                                "or tools/compare_sessions.py <run>")
+    return R.read(result_dir)
+
+
+class MethodLayer(Layer):
+    """Estimated camera tracks of one or more methods of a session, revealed over time."""
+
+    zorder = 4.2
+
+    def __init__(self, result_dir: str | Path, *, methods: list[str] | None = None, align: str = "umeyama",
+                 with_odometry: bool = False):
+        if align not in ALIGN_MODES:
+            raise ValueError(f"align must be one of {ALIGN_MODES}, got {align!r}")
+        self.result_dir, self.align = Path(result_dir), align
+        self.methods, self.with_odometry = methods, with_odometry
+
+    def setup(self, ax, ctx):
+        super().setup(ax, ctx)
+        from gbp.results import METHOD_STYLE
+
+        res = _load_results(self.result_dir)
+        rover_of = _rover_index(ctx.data)
+        wanted = self.methods or [m for m in res.methods() if m != "odometry" or self.with_odometry]
+        self.shown = [m for m in wanted if res.of(m)]
+        self.tracks = []    # (method, rover index, frames, world positions, in map)
+        for method in self.shown:
+            for t in res.of(method):
+                self.tracks.append((method, rover_of[t.rover], t.frames, res.world_poses(t, self.align)[:, :3, 3],
+                                    t.in_shared_map))
+        self.lines, self.heads = [], []
+        for method, rover, _, _, in_map in self.tracks:
+            style, color = METHOD_STYLE.get(method, {}), ctx.colors[rover]
+            (line,) = ax.plot([], [], color=color, linestyle=style.get("linestyle", "-"),
+                              linewidth=1.3 if in_map else 0.8, alpha=0.95 if in_map else 0.5, zorder=self.zorder)
+            (head,) = ax.plot([], [], marker=style.get("marker", "o") if in_map else "x", markersize=5,
+                              markerfacecolor="none", markeredgecolor=color, markeredgewidth=1.3, linestyle="none",
+                              zorder=self.zorder + 0.1)
+            self.lines.append(line)
+            self.heads.append(head)
+        self.any_outside = any(not in_map for *_, in_map in self.tracks)
+
+    def update(self, frame):
+        for (_, _, frames, positions, _), line, head in zip(self.tracks, self.lines, self.heads):
+            uv = self.ctx.project(frame, positions[: int(np.searchsorted(frames, frame, side="right"))])
+            line.set_data(uv[:, 0], uv[:, 1])
+            head.set_data(uv[-1:, 0], uv[-1:, 1])
+
+    def legend(self):
+        from gbp.results import METHOD_LABELS, METHOD_STYLE
+
+        c = self.ctx.style.text
+        handles = [Line2D([], [], color=c, linewidth=1.3, linestyle=METHOD_STYLE.get(m, {}).get("linestyle", "-"),
+                          marker=METHOD_STYLE.get(m, {}).get("marker", "o"), markerfacecolor="none", markevery=[-1],
+                          label=f"{METHOD_LABELS.get(m, m)} ({self.result_dir.name})") for m in self.shown]
+        if self.any_outside:
+            handles.append(Line2D([], [], color=c, linewidth=0.8, alpha=0.5, marker="x", markevery=[-1],
+                                  label="not in the method's shared map (odometry)"))
+        return handles
+
+
+class BeliefLayer(Layer):
+    """Per-pose beliefs of a GBP method: the 2σ ground ellipse of each rover's latest keyframe (pose covariance,
+    position block rotated into the world), red when the true position lies outside it (consistency at a
+    glance: about 86 % of 2σ ellipses should contain the truth), and the sighting factors as edges between the
+    two estimated poses of their keyframe, flashing in the observer's colour."""
+
+    zorder = 4.6
+
+    def __init__(self, result_dir: str | Path, *, method: str = "gbp_c1", align: str = "umeyama",
+                 n_sigma: float = 2.0, consistency: bool = True, edges: bool = True, flash_s: float = 0.4):
+        self.result_dir, self.method, self.align = Path(result_dir), method, align
+        self.n_sigma, self.consistency, self.edges, self.flash_s = n_sigma, consistency, edges, flash_s
+
+    def setup(self, ax, ctx):
+        super().setup(ax, ctx)
+        from gbp.results import ALL_ROVERS
+
+        res = _load_results(self.result_dir)
+        data = ctx.data
+        rover_of = _rover_index(data)
+        A = res.alignments.get((self.method, ALL_ROVERS, self.align))
+        self.beliefs = []   # (rover index, keyframe frames (K,), world positions (K,3), world position covs (K,3,3))
+        self.position_at: dict[tuple[int, int], np.ndarray] = {}
+        for (method, rover), (frames, cov, est) in res.covariances.items():
+            if method != self.method or A is None:   # sessions without beliefs of this method draw nothing
+                continue
+            world = A @ est
+            R_ = world[:, :3, :3]
+            pos_cov = R_ @ cov[:, 3:, 3:] @ R_.transpose(0, 2, 1)     # right perturbation: translation in the pose frame
+            self.beliefs.append((rover_of[rover], np.asarray(frames), world[:, :3, 3], pos_cov))
+            self.position_at.update({(rover, int(f)): p for f, p in zip(frames, world[:, :3, 3])})
+        sightings = [e for e in res.events if e["type"] == "sighting"]
+        sightings.sort(key=lambda e: e["frame"])
+        self.ev_frames = np.array([e["frame"] for e in sightings], dtype=int)
+        self.ev_pairs = [(e["rover_a"], e["rover_b"]) for e in sightings]
+        self.flash_n = max(int(round(self.flash_s * data.fps)), 1)
+        self.robot_color = {rid: ctx.colors[idx] for rid, idx in rover_of.items()}
+        self.ellipses = [ax.plot([], [], color=ctx.colors[r], linewidth=1.0, zorder=self.zorder)[0]
+                         for r, *_ in self.beliefs]
+        self.flash_lines = LineCollection([], linewidths=1.2, capstyle="round", zorder=self.zorder + 0.1)
+        ax.add_collection(self.flash_lines)
+
+    def update(self, frame):
+        data = self.ctx.data
+        for (rover, frames, positions, covs), ell in zip(self.beliefs, self.ellipses):
+            k = int(np.searchsorted(frames, frame, side="right")) - 1
+            if k < 0:
+                ell.set_data([], [])
+                continue
+            pos, cov2 = positions[k], covs[k][:2, :2]
+            ring = self.ctx.project(frame, ground_ellipse(pos, cov2, self.n_sigma))
+            ell.set_data(ring[:, 0], ring[:, 1])
+            color = self.ctx.colors[rover]
+            if self.consistency:
+                gt = data.cam_pose[int(frames[k]), rover][:2, 3]
+                d = gt - pos[:2]
+                if np.isfinite(d).all() and d @ np.linalg.solve(cov2, d) > self.n_sigma ** 2:
+                    color = self.ctx.style.loop_closure
+            ell.set_color(color)
+        if not self.edges:
+            return
+        lo, hi = np.searchsorted(self.ev_frames, (frame - self.flash_n, frame), side="right")
+        segs, colors = [], []
+        for f, (a, b) in zip(self.ev_frames[lo:hi], self.ev_pairs[lo:hi]):
+            pa, pb = self.position_at.get((a, int(f))), self.position_at.get((b, int(f)))
+            if pa is None or pb is None:
+                continue
+            uv = self.ctx.project(frame, np.array([pa, pb]))
+            if np.isfinite(uv).all():
+                segs.append(uv)
+                colors.append(_with_alpha(self.robot_color[a], 1.0 - (frame - f) / self.flash_n))
+        self.flash_lines.set_segments(segs)
+        self.flash_lines.set_color(colors)
+
+    def legend(self):
+        if not self.beliefs:
+            return []
+        c = self.ctx.style.text
+        handles = [Line2D([], [], color=c, linewidth=1.0, label=f"{self.n_sigma:g}σ position belief (latest keyframe)")]
+        if self.consistency:
+            handles.append(Line2D([], [], color=self.ctx.style.loop_closure, linewidth=1.0,
+                                  label="truth outside the ellipse"))
+        if self.edges and len(self.ev_frames):
+            handles.append(Line2D([], [], color=c, linewidth=1.8, label="sighting factor (observer colour)"))
+        return handles
+
+
+class ErrorLayer(Layer):
+    """Error vectors: a thin segment from each method's current estimate to the true camera position at the
+    same evaluation point, so the methods' errors can be compared frame by frame."""
+
+    zorder = 4.4
+
+    def __init__(self, result_dir: str | Path, *, methods: list[str] | None = None, align: str = "umeyama"):
+        self.result_dir, self.methods, self.align = Path(result_dir), methods, align
+
+    def setup(self, ax, ctx):
+        super().setup(ax, ctx)
+        from gbp.results import METHOD_STYLE
+
+        res = _load_results(self.result_dir)
+        rover_of = _rover_index(ctx.data)
+        wanted = self.methods or [m for m in res.methods() if m != "odometry"]
+        self.items = []     # (frames, est positions, gt positions)
+        colors, styles = [], []
+        for method in wanted:
+            for t in res.of(method):
+                self.items.append((t.frames, res.world_poses(t, self.align)[:, :3, 3], t.gt[:, :3, 3]))
+                colors.append(ctx.colors[rover_of[t.rover]])
+                styles.append(METHOD_STYLE.get(method, {}).get("linestyle", "-"))
+        self.lines = LineCollection([], colors=colors, linestyles=styles, linewidths=1.0, zorder=self.zorder)
+        ax.add_collection(self.lines)
+
+    def update(self, frame):
+        segs = []
+        for frames, est, gt in self.items:
+            k = int(np.searchsorted(frames, frame, side="right")) - 1
+            segs.append(self.ctx.project(frame, np.array([est[k], gt[k]])) if k >= 0 else np.full((2, 2), np.nan))
+        self.lines.set_segments(segs)
+
+    def legend(self):
+        return [Line2D([], [], color=self.ctx.style.text, linewidth=1.0, label="error: estimate → truth")]
+
+
+class ResultsHudLayer(Layer):
+    """Below the time stamp: per method of the given sessions, the running mean anchored ATE over the rovers
+    so far (the same metric as the tables), the alignment mode and the batch-solution note (V-F3)."""
+
+    zorder = 10.0
+
+    def __init__(self, result_dirs: list[str | Path], *, methods: list[str] | None = None, align: str = "umeyama"):
+        self.result_dirs, self.methods, self.align = [Path(d) for d in result_dirs], methods, align
+
+    def setup(self, ax, ctx):
+        super().setup(ax, ctx)
+        from gbp.results import METHOD_LABELS, anchored_errors
+
+        self.rows = []      # (label, [(frames, squared errors)])
+        for d in self.result_dirs:
+            res = _load_results(d)
+            for method in self.methods or res.methods():
+                tracks = res.of(method)
+                if tracks and not (method == "odometry" and any("odometry" in lab for lab, _ in self.rows)):
+                    self.rows.append((f"{METHOD_LABELS.get(method, method)} [{d.name}]",
+                                      [(t.frames, anchored_errors(t) ** 2) for t in tracks]))
+        self.text = ax.text(12, 34, "", color=ctx.style.text, fontsize=8, family="monospace", ha="left", va="top",
+                            zorder=self.zorder,
+                            bbox=dict(boxstyle="round,pad=0.3", facecolor=ctx.style.background, alpha=0.75,
+                                      edgecolor="none"))
+
+    def update(self, frame):
+        lines = [f"final estimates (batch, smoothed), aligned: {self.align}; anchored ATE so far:"]
+        for label, tracks in self.rows:
+            per_rover = [np.sqrt(sq[: int(np.searchsorted(fr, frame, side="right"))].mean())
+                         for fr, sq in tracks if np.searchsorted(fr, frame, side="right") > 0]
+            value = f"{np.mean(per_rover):.3f} m" if per_rover else "–"
+            lines.append(f"  {value:>9}  {label}")
+        self.text.set_text("\n".join(lines))
