@@ -83,13 +83,17 @@ def joint_system(
 
 def joint_system_sparse(
     graph: PoseGraph            # linearized
-    ) -> tuple[np.ndarray, sp.csc_matrix]:      # eta (6N,), Lam (6N,6N) sparse
+    ) -> tuple[np.ndarray, sp.csc_matrix]:      # eta (6N+B,), Lam (6N+B, 6N+B) sparse
     """
     joint_system as a sparse matrix: each variable touches only its prior, its two odometry nodes
     and a few sighting nodes, so Lam is >99 % zeros. Duplicate (row, col) entries are summed.
+
+    With bias variables (N4) the B = len(graph.biases) bias unknowns follow the 6N pose unknowns:
+    bias i is row 6N + i; a biased odometry node scatters its 13-D Gaussian into (δ_a, δ_b, δβ_c).
     """
     n = len(graph.variables)
-    eta = np.zeros(6 * n)
+    size = 6 * n + len(graph.biases)
+    eta = np.zeros(size)
     rows, cols, vals = [], [], []
 
     def scatter(idx: np.ndarray, L: np.ndarray) -> None:
@@ -104,10 +108,16 @@ def joint_system_sparse(
         scatter(idx, v.prior.Lam)
     for fn in graph.factors:
         idx = np.r_[6 * fn.a:6 * fn.a + 6, 6 * fn.b:6 * fn.b + 6]
+        if fn.c is not None:
+            idx = np.r_[idx, 6 * n + fn.c]
         eta[idx] += fn.linear.eta
         scatter(idx, fn.linear.Lam)
+    for i, bv in enumerate(graph.biases):
+        idx = np.array([6 * n + i])
+        eta[idx] += bv.prior.eta
+        scatter(idx, bv.prior.Lam)
     Lam = sp.coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
-                        shape=(6 * n, 6 * n)).tocsc()
+                        shape=(size, size)).tocsc()
     return eta, 0.5 * (Lam + Lam.T).tocsc()
 
 
@@ -139,11 +149,13 @@ def marginal_covariances(
     n: int,                     # number of variables
     chunk: int = 256,           # variables per solve, bounds memory to 6N x 6·chunk
     ) -> np.ndarray:            # (n,6,6) diagonal blocks of Lam⁻¹
-    """Only the 6x6 diagonal blocks of the inverse, solved block-column by block-column."""
+    """Only the 6x6 diagonal blocks of the pose variables in the inverse, solved block-column by
+    block-column. The system may be larger than 6n (bias unknowns after the poses)."""
+    size = lu.shape[0]
     out = np.empty((n, 6, 6))
     for start in range(0, n, chunk):
         stop = min(start + chunk, n)
-        E = np.zeros((6 * n, 6 * (stop - start)))
+        E = np.zeros((size, 6 * (stop - start)))
         E[np.arange(6 * start, 6 * stop), np.arange(6 * (stop - start))] = 1.0
         X = lu.solve(E)
         for v in range(start, stop):
@@ -152,12 +164,28 @@ def marginal_covariances(
     return 0.5 * (out + out.transpose(0, 2, 1))
 
 
+def bias_variances(
+    lu,                         # from _factor, over the full system
+    n_pose_vars: int,           # V
+    n_biases: int               # B
+    ) -> np.ndarray:            # (B,) marginal variances of the bias unknowns [(rad/m)²]
+    """Diagonal entries 6V+i of the inverse joint precision: one solve with the unit columns of the biases."""
+    if n_biases == 0:
+        return np.zeros(0)
+    rows = 6 * n_pose_vars + np.arange(n_biases)
+    E = np.zeros((lu.shape[0], n_biases))
+    E[rows, np.arange(n_biases)] = 1.0
+    X = lu.solve(E)
+    return X[rows, np.arange(n_biases)].copy()
+
+
 def gauss_newton_reference(
     graph: PoseGraph,
     iters: int = 20,            # max Gauss-Newton steps
     tol: float = 1e-8,          # stop when max |δ| < tol (finite-difference Jacobians leave a ~1e-9 floor)
     eps: float = 1e-6,          # finite-difference step for the factor Jacobians (as in linearize)
     steps: list | None = None,  # appended per GN step: max |δ| (float)
+    biases_out: dict | None = None,     # filled with "mean" (B,) [rad/m] and "var" (B,) with bias variables
     ) -> tuple[list[np.ndarray], np.ndarray]:   # means [(4,4)] in variable order, (N,6,6) marginal covariances
     """
     Centralized solution of the C1 pose graph: Gauss-Newton on the (sparse) joint system.
@@ -166,6 +194,9 @@ def gauss_newton_reference(
     The covariances are the exact marginals at the returned means, in each variable's tangent space
     ([rot, trans], right perturbation x̄ @ exp(δ)), i.e. what GBP's belief covariances approximate.
     Raises np.linalg.LinAlgError if the joint precision is not positive definite.
+
+    With bias variables (bias_mode "variable", N4) the biases are unknowns too; their estimates and
+    marginal variances go to biases_out. The pose covariances then include the bias uncertainty.
     """
     g = copy.deepcopy(graph)
     for _ in range(iters):
@@ -174,6 +205,8 @@ def gauss_newton_reference(
         delta = _factor(Lam).solve(eta)
         for v_id, v in enumerate(g.variables):
             v.mean = v.mean @ exp(delta[6 * v_id:6 * v_id + 6])
+        for i, bv in enumerate(g.biases):
+            bv.mean += float(delta[6 * len(g.variables) + i])
         step = float(np.abs(delta).max())
         if steps is not None:
             steps.append(step)
@@ -185,5 +218,9 @@ def gauss_newton_reference(
     # marginals at the solution: relinearize there, keep the diagonal blocks of the inverse precision
     linearize(g, eps)
     _, Lam = joint_system_sparse(g)
-    cov = marginal_covariances(_factor(Lam), len(g.variables))
+    lu = _factor(Lam)
+    cov = marginal_covariances(lu, len(g.variables))
+    if biases_out is not None:
+        biases_out["mean"] = np.array([bv.mean for bv in g.biases])
+        biases_out["var"] = bias_variances(lu, len(g.variables), len(g.biases))
     return [v.mean.copy() for v in g.variables], cov

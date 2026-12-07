@@ -265,6 +265,102 @@ def odometry_covariance(
     return 0.5 * (cov + cov.T)
 
 
+def odometry_bias_direction(
+    steps: np.ndarray,          # (m,4,4) frame steps between two keyframes (poses.segment_steps)
+) -> np.ndarray:                # (6,) b, [rot, trans]
+    """
+    How a yaw bias of 1 rad per metre changes the segment's relative motion, to first order:
+    z(beta) ≈ z(0) @ exp(beta * b).
+
+    Same propagation as odometry_covariance (yaw about the camera's optical y, carried to the segment
+    end by adjoint(inv(P_s))), but deterministic: each step contributes its length d_s, not a variance.
+    The translation part is the lever arm of early heading errors.
+
+    steps:  (m,4,4) inv(odom[f]) @ odom[f+1] for f = f_a .. f_b-1
+    return: (6,) b in the segment-end tangent, [rot, trans]
+    """
+    e_y = np.array([0.0, 1.0, 0.0])     # camera vertical axis (optical y), the drift rotates about it
+    b = np.zeros(6)
+    P = np.eye(4)                       # product of the steps after the current one
+    for S in steps[::-1]:
+        A = adjoint(inv(P))
+        d = float(np.linalg.norm(S[:3, 3]))
+        g = np.concatenate([S[:3, :3].T @ e_y, np.zeros(3)])
+        b += A @ g * d
+        P = S @ P
+    return b
+
+
+@dataclass
+class BiasedOdometryFactor:
+    """
+    Odometry between two consecutive keyframe poses of one rover, with the rover's yaw bias beta as a
+    third unknown: "x_b sits where the bias-corrected odometry says, relative to x_a".
+
+    The drift model gives z ≈ z_true @ exp(beta * b + random part), so the bias-free motion is
+    z @ exp(-beta * b) and the residual is r = log(exp(beta * b) @ inv(z) @ inv(X_a) @ X_b), zero when
+    X_b = X_a @ z @ exp(-beta * b). cov holds only the random part (odometry_covariance with
+    bias_mode="ignore"): the bias is no longer noise but a variable shared by all segments of the rover.
+    Linearized over the 13-vector (delta_a, delta_b, delta_beta). Stays on the rover.
+    """
+    z: np.ndarray       # (4,4) measured relative motion from keyframe a to keyframe b
+    cov: np.ndarray     # (6,6) covariance of the random part of z, [rot, trans]
+    b: np.ndarray       # (6,) odometry_bias_direction of the segment (per rad/m of bias)
+
+    def residual(
+        self,
+        X_a: np.ndarray,
+        X_b: np.ndarray,
+        beta: float = 0.0
+        ) -> np.ndarray:
+        """
+        X_a, X_b: (4,4) current guesses of the two keyframe poses (shared frame)
+        beta:     current guess of the rover's yaw bias [rad/m]
+        return:   (6,) log(exp(beta * b) @ inv(z) @ inv(X_a) @ X_b), [rot, trans]
+        """
+        return log(exp(beta * self.b) @ inv(self.z) @ inv(X_a) @ X_b)
+
+    def jacobian(
+        self,
+        X_a: np.ndarray,
+        X_b: np.ndarray,
+        beta: float,
+        eps: float
+        ) -> np.ndarray:
+        """
+        Numeric Jacobian of the residual w.r.t. the 13-vector (delta_a, delta_b, delta_beta), central
+        differences: right perturbations X @ exp(delta) for the poses, beta ± eps for the bias.
+        Columns 0-5: delta_a, 6-11: delta_b, 12: delta_beta. Near the truth column 12 ≈ b.
+
+        return: (6,13)
+        """
+        J = np.zeros((6, 13))
+        for k in range(13):
+            d = np.zeros(13); d[k] = eps
+            r_plus = self.residual(X_a @ exp(d[:6]), X_b @ exp(d[6:12]), beta + d[12])
+            r_minus = self.residual(X_a @ exp(-d[:6]), X_b @ exp(-d[6:12]), beta - d[12])
+            J[:, k] = (r_plus - r_minus) / (2 * eps)
+        return J
+
+    def linearize(
+        self,
+        X_a: np.ndarray,
+        X_b: np.ndarray,
+        beta: float,
+        eps: float = 1e-6
+        ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Information form at (X_a, X_b, beta), over (delta_a, delta_b, delta_beta):
+            eta = -J^T W r0   (13,)
+            Lam =  J^T W J    (13,13), symmetric, rank 6
+        with W = inv(cov), J = jacobian, r0 = residual.
+        """
+        r0 = self.residual(X_a, X_b, beta)
+        W = np.linalg.inv(self.cov)
+        J = self.jacobian(X_a, X_b, beta, eps)
+        return -J.T @ W @ r0, J.T @ W @ J
+
+
 
 def build_factors(
     data # RunData (no type-hint to avoid circular dependency)

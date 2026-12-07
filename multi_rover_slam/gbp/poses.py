@@ -18,6 +18,12 @@ Step 5: GBP by synchronous flooding (iterate). Step 8 (C1b): the sweep schedule 
 rover a forward and a backward pass along the odometry chain, then one exchange over the sightings.
 Same fixed point, but information crosses a whole chain per round instead of one hop per iteration.
 run_gbp(schedule="flood" | "sweep") picks one.
+
+N4 (bias_mode "variable"): one scalar yaw-bias variable per rover (PoseGraph.biases, BiasVariable), shared
+by all its odometry segments. Odometry nodes then link (x_a, x_b, beta_i) with a 13-D Gaussian; the generic
+node_message handles that layout. The "local" schedule (local_round) solves each rover's chain + bias
+exactly and passes GBP messages only between rovers; "sweep" also supports biases (update_biases, damped)
+but diverges on the recorded runs, because the bias-chain loops are strongly coupled.
 """
 
 from __future__ import annotations
@@ -28,7 +34,10 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .data import Observation, keyframe_step
-from .factors import ObservationFactor, OdometryFactor, PriorFactor, odometry_covariance
+from .factors import (
+    BiasedOdometryFactor, ObservationFactor, OdometryFactor, PriorFactor, odometry_bias_direction,
+    odometry_covariance,
+)
 from .gbp import Comm, Gaussian, damp, factor_message
 from .lie import exp, inv
 
@@ -84,6 +93,15 @@ def last_keyframe_index(
 # ====================================================================== Step 3: sightings on poses
 
 SWAP = np.r_[6:12, 0:6]     # (δ_first, δ_second) -> (δ_second, δ_first) in a 12-vector
+
+A_IDX = np.arange(0, 6)     # δ_a inside a node's Gaussian
+B_IDX = np.arange(6, 12)    # δ_b
+C_IDX = np.array([12])      # δβ (only on biased odometry nodes, N4)
+
+# Damping of the bias messages (odometry node -> bias). The bias is a star over its rover's whole chain,
+# which makes short, strongly coupled loops; undamped, those messages oscillate and diverge (synthetic
+# scene: diverges at 0.3, converges at 0.5 in ~160 rounds). Only these messages are damped.
+BIAS_DAMPING = 0.7
 
 VarKey = tuple[int, int]    # (rover, k): one pose variable
 
@@ -206,6 +224,8 @@ class PairFactor:
     kind "odom": one OdometryFactor between x_{i,k} and x_{i,k+1}; stays on rover i.
     kind "obs":  the sightings of one unordered variable pair; a = lower rover, which owns the node,
                  so msg_to_b and inbox_b are the ones that cross the radio link.
+    kind "odom" with c set (bias_mode "variable", N4): one BiasedOdometryFactor over (x_a, x_b, beta_c);
+                 linear is then 13-D (A_IDX, B_IDX, C_IDX) and inbox_c / msg_to_c are 1-D.
     """
     a: int                      # variable index, first 6 of the 12-vector
     b: int                      # variable index, last 6
@@ -216,6 +236,24 @@ class PairFactor:
     inbox_b: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
     msg_to_a: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
     msg_to_b: Gaussian = field(default_factory=lambda: Gaussian.zeros(6))
+    c: int | None = None        # bias variable index (graph.biases) on biased odometry nodes, else None
+    inbox_c: Gaussian = field(default_factory=lambda: Gaussian.zeros(1))
+    msg_to_c: Gaussian = field(default_factory=lambda: Gaussian.zeros(1))
+
+
+@dataclass
+class BiasVariable:
+    """
+    beta_i: rover i's yaw bias [rad per metre driven], shared by all its odometry segments (N4).
+    A scalar, so its tangent is the plain difference: beta = mean + δβ. Its Gaussians are 1-D.
+    """
+    rover: int
+    mean: float                 # β̄, current linearization point [rad/m]
+    prior_mean: float           # μ_β of the prior [rad/m]
+    prior_sigma: float          # σ_β of the prior [rad/m]
+    prior: Gaussian = field(default_factory=lambda: Gaussian.zeros(1))
+    belief: Gaussian = field(default_factory=lambda: Gaussian.zeros(1))
+    factor_ids: list[int] = field(default_factory=list)     # the rover's odometry nodes (graph.chains[rover])
 
 
 @dataclass
@@ -226,6 +264,7 @@ class PoseGraph:
     index: dict[VarKey, int]                # (rover, k) -> variable index
     chains: list[list[int]]                 # per rover: odometry factor ids, k = 0 .. K-2 in order
     keyframes: np.ndarray                   # (K,) frame index of each keyframe, shared by all rovers
+    biases: list[BiasVariable] = field(default_factory=list)   # one per rover with bias_mode "variable"
 
 
 def segment_steps(
@@ -250,13 +289,19 @@ def build_pose_graph_from(
     odom_floor: tuple[float, float] = (1e-4, 1e-3),
     prior_sigma: float = 1e-4,
     weak_prior_sigma: float = 10.0,
+    bias_prior_sigma: float = float(np.deg2rad(0.5)),
     ) -> PoseGraph:
     """
     The C1 pose graph from plain arrays (build_pose_graph unpacks a RunData into this).
 
     Order: variables rover by rover, k ascending; factors: all odometry factors rover by rover,
     then the sighting nodes in group_sightings order. All Gaussians start at zero; call linearize().
+
+    bias_mode "ignore" / "inflate": see odometry_covariance. "variable" (N4): one BiasVariable per rover
+    (prior N(0, bias_prior_sigma²), rad/m) and every odometry node becomes (x_a, x_b, beta_i) with a
+    BiasedOdometryFactor whose covariance is the random part only.
     """
+    variable = bias_mode == "variable"
     n_rovers = len(odom)
     if len(F) != n_rovers:
         raise ValueError(f"{len(F)} frames F for {n_rovers} rovers")
@@ -288,21 +333,31 @@ def build_pose_graph_from(
         return fid
 
     # 2. odometry factors along each rover's chain
+    biases = [BiasVariable(rover=i, mean=0.0, prior_mean=0.0, prior_sigma=float(bias_prior_sigma))
+              for i in range(n_rovers)] if variable else []
     chains: list[list[int]] = []
     for i in range(n_rovers):
         chain = []
         for k in range(len(keyframes) - 1):
             f_a, f_b = int(keyframes[k]), int(keyframes[k + 1])
+            steps = segment_steps(odom[i], f_a, f_b)
             cov = odometry_covariance(
-                segment_steps(odom[i], f_a, f_b),
+                steps,
                 trans_sigma=drift.get("trans_sigma", 0.0),
                 yaw_sigma_deg_per_m=drift.get("yaw_sigma_deg_per_m", 0.0),
                 yaw_bias_deg_per_m=drift.get("yaw_bias_deg_per_m", 0.0),
-                bias_mode=bias_mode,
+                bias_mode="ignore" if variable else bias_mode,
                 floor=odom_floor,
             )
-            factor = OdometryFactor(z=inv(odom[i][f_a]) @ odom[i][f_b], cov=cov)
-            chain.append(add_factor(PairFactor(index[i, k], index[i, k + 1], "odom", [(factor, False)])))
+            z = inv(odom[i][f_a]) @ odom[i][f_b]
+            if variable:
+                factor = BiasedOdometryFactor(z=z, cov=cov, b=odometry_bias_direction(steps))
+                fid = add_factor(PairFactor(index[i, k], index[i, k + 1], "odom", [(factor, False)], c=i))
+                biases[i].factor_ids.append(fid)
+            else:
+                factor = OdometryFactor(z=z, cov=cov)
+                fid = add_factor(PairFactor(index[i, k], index[i, k + 1], "odom", [(factor, False)]))
+            chain.append(fid)
         chains.append(chain)
 
     # 3. sighting nodes, one per unordered variable pair
@@ -319,7 +374,7 @@ def build_pose_graph_from(
                for i in range(1, n_rovers)]
 
     return PoseGraph(variables=variables, factors=factors, priors=priors, index=index,
-                     chains=chains, keyframes=keyframes)
+                     chains=chains, keyframes=keyframes, biases=biases)
 
 
 def build_pose_graph(
@@ -348,7 +403,8 @@ def linearize(
     ) -> None:
     """
     Linearize every prior and factor node at the current means (one Gauss-Newton step).
-    Fills PoseVariable.prior / belief and PairFactor.linear, and resets all messages to zero,
+    Fills PoseVariable.prior / belief, BiasVariable.prior / belief and PairFactor.linear (12-D, or 13-D
+    for biased odometry nodes), and resets all messages to zero,
     because messages computed around old means mean nothing at new ones.
     """
     V = graph.variables
@@ -359,10 +415,21 @@ def linearize(
         V[p.var].prior = V[p.var].prior + Gaussian(eta, Lam)
     for v in V:
         v.belief = v.prior.copy()                   # no messages yet: belief = prior
+    for bv in graph.biases:                         # prior ½ w (β̄ + δβ − μ)² as a Gaussian over δβ
+        w = 1.0 / bv.prior_sigma ** 2
+        bv.prior = Gaussian(np.array([w * (bv.prior_mean - bv.mean)]), np.array([[w]]))
+        bv.belief = bv.prior.copy()
 
     for fn in graph.factors:
-        eta, Lam = linearize_oriented(fn.measurements, V[fn.a].mean, V[fn.b].mean, eps)
+        if fn.c is None:
+            eta, Lam = linearize_oriented(fn.measurements, V[fn.a].mean, V[fn.b].mean, eps)
+        else:                                       # biased odometry: never swapped, 13-D
+            (f, _), = fn.measurements
+            eta, Lam = f.linearize(V[fn.a].mean, V[fn.b].mean, graph.biases[fn.c].mean, eps)
+            Lam = 0.5 * (Lam + Lam.T)
         fn.linear = Gaussian(eta, Lam)
+        fn.inbox_c = Gaussian.zeros(1)
+        fn.msg_to_c = Gaussian.zeros(1)
         fn.inbox_a = Gaussian.zeros(6)
         fn.inbox_b = Gaussian.zeros(6)
         fn.msg_to_a = Gaussian.zeros(6)
@@ -410,6 +477,30 @@ def message_to(
     if v_id == fn.b:
         return fn.msg_to_b
     raise ValueError(f"variable {v_id} is not connected to this node (a={fn.a}, b={fn.b})")
+
+
+def node_message(
+    linear: Gaussian,                               # the node's own Gaussian, 12-D or 13-D
+    incoming: list[tuple[np.ndarray, Gaussian]],    # (index block, variable-to-node message) to add first
+    keep: np.ndarray                                # index block of the receiving variable
+    ) -> Gaussian:                                  # len(keep)-D message
+    """
+    Factor-to-variable message for a node with any number of variables: add what the other variables
+    told the node (each into its block), then integrate everything except `keep` out (Schur complement,
+    pseudo-inverse of the dropped block as in gbp.gbp.marginalize). For a 12-D node with one incoming
+    block this is exactly gbp.gbp.factor_message.
+    """
+    g = linear.copy()
+    for idx, msg in incoming:
+        g.eta[idx] += msg.eta
+        g.Lam[np.ix_(idx, idx)] += msg.Lam
+    drop = np.setdiff1d(np.arange(len(g.eta)), keep)
+    L_kk = g.Lam[np.ix_(keep, keep)]
+    L_kd = g.Lam[np.ix_(keep, drop)]
+    L_dd_inv = np.linalg.pinv(g.Lam[np.ix_(drop, drop)], rcond=1e-12, hermitian=True)
+    eta = g.eta[keep] - L_kd @ L_dd_inv @ g.eta[drop]
+    Lam = L_kk - L_kd @ L_dd_inv @ L_kd.T
+    return Gaussian(eta, 0.5 * (Lam + Lam.T))
 
 
 def _nodes(graph: PoseGraph, factor_ids) -> list[PairFactor]:
@@ -502,10 +593,11 @@ def update_means(
     graph: PoseGraph
     ) -> float:
     """
-    Gauss-Newton step: x̄_v ← x̄_v @ exp(δ_v) with δ_v = belief_v.mean().
-    Returns max |δ|.
+    Gauss-Newton step: x̄_v ← x̄_v @ exp(δ_v) with δ_v = belief_v.mean(); bias means β̄ ← β̄ + δβ.
+    Returns max |δ| over poses and biases.
     """
     bad = [(v.rover, v.k) for v in graph.variables if not is_informative(v.belief)]
+    bad += [("bias", bv.rover) for bv in graph.biases if not is_informative(bv.belief)]
     if bad: 
         raise RuntimeError(f"beliefs not informative after the inner loop: {bad[:10]} ...")
     largest = 0.0
@@ -513,6 +605,10 @@ def update_means(
         d = v.belief.mean()
         v.mean = v.mean @ exp(d)          # right perturbation, as in every factor's jacobian
         largest = max(largest, float(np.abs(d).max()))
+    for bv in graph.biases:               # a scalar: plain addition
+        d = float(bv.belief.mean()[0])
+        bv.mean += d
+        largest = max(largest, abs(d))
     return largest
 
 # ====================================================================== Step 8 (C1b): sweep schedule
@@ -544,41 +640,89 @@ def sweep_chain(
     One pass along a rover's odometry chain. Forward, node (k, k+1) takes x_k's current belief (minus
     its own earlier message), sends to x_{k+1} and updates x_{k+1}'s belief at once, so information
     travels the whole chain in one pass instead of one hop per flooding iteration. Odometry nodes stay
-    on their rover: no Comm.
+    on their rover: no Comm. Biased odometry nodes (N4) also take the bias variable's current belief
+    (minus their own earlier message) and integrate it out.
     """
     nodes = [graph.factors[fid] for fid in (reversed(chain) if backward else chain)]
     V = graph.variables
     for fn in nodes:
+        if fn.c is not None:            # biased odometry: β's current belief minus this node's message
+            fn.inbox_c = graph.biases[fn.c].belief - fn.msg_to_c
         if not backward:
             fn.inbox_a = V[fn.a].belief - fn.msg_to_a
             if fn.inbox_a.Lam.any():
-                new = factor_message(fn.linear, incoming=fn.inbox_a, to_first=False)
+                if fn.c is None:
+                    new = factor_message(fn.linear, incoming=fn.inbox_a, to_first=False)
+                else:
+                    new = node_message(fn.linear, [(A_IDX, fn.inbox_a), (C_IDX, fn.inbox_c)], keep=B_IDX)
                 _set_message(graph, fn, to_b=True, new=damp(new, old=fn.msg_to_b, beta=damping))
         else:
             fn.inbox_b = V[fn.b].belief - fn.msg_to_b
             if fn.inbox_b.Lam.any():
-                new = factor_message(fn.linear, incoming=fn.inbox_b, to_first=True)
+                if fn.c is None:
+                    new = factor_message(fn.linear, incoming=fn.inbox_b, to_first=True)
+                else:
+                    new = node_message(fn.linear, [(B_IDX, fn.inbox_b), (C_IDX, fn.inbox_c)], keep=A_IDX)
                 _set_message(graph, fn, to_b=False, new=damp(new, old=fn.msg_to_a, beta=damping))
+
+
+def update_biases(
+    graph: PoseGraph,
+    rover: int,
+    damping: float = BIAS_DAMPING
+    ) -> None:
+    """
+    Every odometry node of the rover sends its bias variable a 1-D message (its 13-D Gaussian plus what
+    both poses told it, poses integrated out); the bias belief becomes prior + the sum of these messages.
+    The messages are damped (BIAS_DAMPING): the bias-chain loops diverge without it.
+    Stays on the rover: no Comm. No-op if the graph has no bias variables.
+    """
+    if not graph.biases:
+        return
+    V = graph.variables
+    bv = graph.biases[rover]
+    belief = bv.prior.copy()
+    for fid in bv.factor_ids:
+        fn = graph.factors[fid]
+        fn.inbox_a = V[fn.a].belief - fn.msg_to_a
+        fn.inbox_b = V[fn.b].belief - fn.msg_to_b
+        if fn.inbox_a.Lam.any() and fn.inbox_b.Lam.any():
+            new = node_message(fn.linear, [(A_IDX, fn.inbox_a), (B_IDX, fn.inbox_b)], keep=C_IDX)
+            fn.msg_to_c = damp(new, old=fn.msg_to_c, beta=damping)
+        belief = belief + fn.msg_to_c
+    bv.belief = belief
+
+
+def _bias_belief(graph: PoseGraph, bv: BiasVariable) -> Gaussian:
+    """prior + Σ messages of the bias variable's odometry nodes."""
+    belief = bv.prior.copy()
+    for fid in bv.factor_ids:
+        belief = belief + graph.factors[fid].msg_to_c
+    return belief
 
 
 def sweep_round(
     graph: PoseGraph,
     damping: float = 0.0,
-    comm: Comm | None = None
+    comm: Comm | None = None,
+    bias_damping: float = BIAS_DAMPING
     ) -> float:
     """
     One round of the C1b schedule: on every rover a forward and a backward sweep along its odometry
     chain (exact on the chain, a tree), then one flooding exchange over all other nodes (sightings,
-    through Comm). Afterwards every belief is recomputed from prior + messages (no drift from the
-    incremental updates).
+    through Comm). With bias variables (N4), each rover's bias collects its odometry messages right after
+    the rover's two sweeps (update_biases). Afterwards every belief (poses and biases) is recomputed from
+    prior + messages (no drift from the incremental updates).
 
     Returns the largest change of a belief mean over the round, or inf while any belief is not yet
     informative (same contract as update_beliefs, so run_gbp can use either).
     """
     before = _belief_means(graph)
-    for chain in graph.chains:
+    before_bias = [float(bv.belief.mean()[0]) if is_informative(bv.belief) else None for bv in graph.biases]
+    for rover, chain in enumerate(graph.chains):
         sweep_chain(graph, chain, backward=False, damping=damping)
         sweep_chain(graph, chain, backward=True, damping=damping)
+        update_biases(graph, rover, max(damping, bias_damping))
 
     in_chain = {fid for chain in graph.chains for fid in chain}
     others = [fid for fid in range(len(graph.factors)) if fid not in in_chain]
@@ -595,10 +739,109 @@ def sweep_round(
             largest = np.inf
         else:
             largest = max(largest, float(np.abs(new.mean() - before[v_id]).max()))
+    for bv, old in zip(graph.biases, before_bias):
+        bv.belief = _bias_belief(graph, bv)
+        if not is_informative(bv.belief) or old is None:
+            largest = np.inf
+        else:
+            largest = max(largest, abs(float(bv.belief.mean()[0]) - old))
     return largest
 
 
-SCHEDULES = {"flood": iterate, "sweep": sweep_round}
+# ====================================================================== N4: exact local solve per rover
+
+def local_solve(
+    graph: PoseGraph,
+    rover: int
+    ) -> None:
+    """
+    Exact inference inside one rover: its pose priors, the messages its poses currently receive from
+    nodes outside its odometry chain (sightings), its odometry nodes and (with bias variables) its bias
+    prior, solved jointly. Sets every pose belief of the rover (and its bias belief) to the exact local
+    marginal.
+
+    This is the rover as one cluster of a cluster graph: inside it inference is exact, between rovers
+    messages still pass over the sighting nodes. On a plain chain it gives the same beliefs as a forward +
+    backward sweep; with a bias variable the chain and the bias form loops that loopy GBP handles badly
+    (the damped bias star diverges on the recorded runs), and the local solve removes them.
+    Odometry-node messages are not used or updated; beliefs are no longer prior + Σ messages.
+    """
+    chain = graph.chains[rover]
+    chain_set = set(chain)
+    var_ids = [graph.index[rover, k] for k in range(len(graph.keyframes))]
+    local = {v_id: n for n, v_id in enumerate(var_ids)}
+    n_pose = 6 * len(var_ids)
+    has_bias = bool(graph.biases)
+    size = n_pose + (1 if has_bias else 0)
+    eta, Lam = np.zeros(size), np.zeros((size, size))
+
+    for v_id in var_ids:
+        s_ = slice(6 * local[v_id], 6 * local[v_id] + 6)
+        g = graph.variables[v_id].prior
+        for fid in graph.variables[v_id].factor_ids:
+            if fid not in chain_set:
+                g = g + message_to(graph.factors[fid], v_id)
+        eta[s_] += g.eta
+        Lam[s_, s_] += g.Lam
+    for fid in chain:
+        fn = graph.factors[fid]
+        idx = np.r_[6 * local[fn.a]:6 * local[fn.a] + 6, 6 * local[fn.b]:6 * local[fn.b] + 6]
+        if fn.c is not None:
+            idx = np.r_[idx, n_pose]
+        eta[idx] += fn.linear.eta
+        Lam[np.ix_(idx, idx)] += fn.linear.Lam
+    if has_bias:
+        bv = graph.biases[rover]
+        eta[n_pose] += bv.prior.eta[0]
+        Lam[n_pose, n_pose] += bv.prior.Lam[0, 0]
+
+    cov = np.linalg.inv(0.5 * (Lam + Lam.T))
+    mu = cov @ eta
+    for v_id in var_ids:
+        s_ = slice(6 * local[v_id], 6 * local[v_id] + 6)
+        L = np.linalg.inv(cov[s_, s_])
+        L = 0.5 * (L + L.T)
+        graph.variables[v_id].belief = Gaussian(L @ mu[s_], L)
+    if has_bias:
+        w = 1.0 / cov[n_pose, n_pose]
+        graph.biases[rover].belief = Gaussian(np.array([w * mu[n_pose]]), np.array([[w]]))
+
+
+def local_round(
+    graph: PoseGraph,
+    damping: float = 0.0,
+    comm: Comm | None = None
+    ) -> float:
+    """
+    One round of the "local" schedule: an exact local_solve on every rover (using the sighting messages
+    of the previous round), then one exchange over all non-chain nodes (sightings, through Comm).
+    Returns the largest change of a belief mean (poses and biases), inf while any belief is singular.
+    """
+    before = _belief_means(graph)
+    before_bias = [float(bv.belief.mean()[0]) if is_informative(bv.belief) else None for bv in graph.biases]
+    for rover in range(len(graph.chains)):
+        local_solve(graph, rover)
+
+    largest = 0.0
+    for v, old in zip(graph.variables, before):
+        if old is None or not is_informative(v.belief):
+            largest = np.inf
+        else:
+            largest = max(largest, float(np.abs(v.belief.mean() - old).max()))
+    for bv, old in zip(graph.biases, before_bias):
+        if old is None:
+            largest = np.inf
+        else:
+            largest = max(largest, abs(float(bv.belief.mean()[0]) - old))
+
+    in_chain = {fid for chain in graph.chains for fid in chain}
+    others = [fid for fid in range(len(graph.factors)) if fid not in in_chain]
+    send_variable_messages(graph, comm, others)
+    send_factor_messages(graph, damping, comm, others)
+    return largest
+
+
+SCHEDULES = {"flood": iterate, "sweep": sweep_round, "local": local_round}
 
 
 def run_gbp(
@@ -611,15 +854,23 @@ def run_gbp(
     comm: Comm | None = None,
     history: list | None = None,        # appended per GN step: [x̄_v (4,4) for every variable]
     iterations: list | None = None,     # appended per GN step: inner iterations (flood) or rounds (sweep)
-    schedule: str = "flood",            # "flood": iterate(); "sweep": sweep_round() (C1b)
+    schedule: str = "flood",            # "flood": iterate(); "sweep": sweep_round() (C1b); "local": local_round() (N4)
+    bias_damping: float = BIAS_DAMPING, # damping of the bias messages (sweep with bias variables only)
 ) -> list[np.ndarray]:                  # final x̄_v, in variable order, (4,4) each
     """
     Gauss-Newton around GBP: linearize, run the inner loop until the beliefs stop changing, move the
-    means, repeat. schedule picks the inner step; both have the same fixed point.
+    means, repeat. schedule picks the inner step; all have the same fixed point for the means. Bias
+    variables (N4) need "local" (exact per rover; "sweep" works on small graphs but its damped bias
+    messages diverge on the recorded runs); their estimates stay in graph.biases (mean, belief).
     """
     if schedule not in SCHEDULES:
         raise ValueError(f"schedule must be one of {sorted(SCHEDULES)}, got {schedule!r}")
+    if graph.biases and schedule == "flood":
+        raise ValueError("bias variables (bias_mode 'variable') need schedule 'local' (or 'sweep')")
     step_fn = SCHEDULES[schedule]
+    if schedule == "sweep":
+        def step_fn(g, d, c):
+            return sweep_round(g, d, c, bias_damping)
     for _ in range(outer):
         linearize(graph)
         for n_iter in range(1, inner + 1):

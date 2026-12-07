@@ -146,3 +146,29 @@ def test_driver_reference_only(tmp_path):
     assert {"odometry", "sightings", "poses"} <= set(block)
     assert "ref" in block["poses"] and "gbp" not in block["poses"]
     assert "z_u_true_mean" in block["sightings"]
+
+
+# ====================================================================== bias (N4)
+
+def test_bias_odometry_consistency_at_true_bias():
+    """Biased odometry factors scored at the true bias leave only the random part: NEES back to honest,
+    while scoring them at bias 0 shows the bias."""
+    from test_gbp_poses import biased_scene
+    gt, graph, truth = biased_scene()
+    X_true = np.array([gt[v.rover][v.frame] for v in graph.variables])
+    at_truth = C.summarize_consistency(C.odometry_consistency(graph, X_true, list(truth)), [], [], [])
+    at_zero = C.summarize_consistency(C.odometry_consistency(graph, X_true), [], [], [])
+    assert at_truth["odometry"]["nees_mean"] < 0.2 * at_zero["odometry"]["nees_mean"], (at_truth, at_zero)
+
+
+@needs_session
+def test_bias_driver_reference_only(tmp_path):
+    """--reference-only --bias-mode variable writes the per-rover bias block."""
+    phase_c = importlib.import_module("gbp_phase_c")
+    phase_c.main([str(RUN), "--cslam-session", str(SESSION), "--reference-only", "--bias-mode", "variable",
+                  "--max-s", "10", "--out-root", str(tmp_path), "--label", "bias"])
+    (out,) = [p for p in tmp_path.iterdir() if p.is_dir() and not p.is_symlink()]
+    summary = yaml.safe_load((out / "summary.yaml").read_text())
+    assert len(summary["bias"]) == 9
+    row = summary["bias"][0]
+    assert row["ref_sigma_deg_per_m"] > 0 and "gbp_mean_deg_per_m" not in row

@@ -1,9 +1,9 @@
-"""Tests for the common CSV results (gbp.results, gbp.export), the figures (gbp.plots), the comparison filters
-(tools/compare_sessions.py) and the CSV-based overseer layers.
+"""Tests for the common CSV results (gbp.results, gbp.export) and the CSV-based overseer layers
+(visualization.overseer; the GBP figures are tested in visualization/tests).
 
     cd multi_rover_slam && python3 -m pytest gbp/tests/test_gbp_results.py -q
 
-Sections: results (contract, metrics), plots, compare, overseer. The recorded-run tests need the 9R wander
+Sections: results (contract, metrics), overseer. The recorded-run tests need the 9R wander
 run, its gt session and the C1 sweep session with CSV results; they are skipped otherwise.
 """
 
@@ -116,66 +116,23 @@ def test_results_match_cslam_evaluation():
     assert everyone["n_rovers"] == len(streams) and everyone["coverage"] == pytest.approx(len(merged) / len(streams))
 
 
-# ====================================================================== plots
-
-def test_plots_write_figures(tmp_path):
-    """The three per-session figures are written from the CSV inputs alone."""
-    from gbp import plots
-
-    res, _ = synthetic_results()
-    assert plots.errors_over_time(res, tmp_path / "e.png", title="t").is_file()
-    poses = tmp_path / "poses.csv"
-    rows = ["rover,k,frame,nees_gbp,nees_ref,overconfidence", "0,0,0,nan,nan,nan"]
-    rows += [f"1,{k},{12 * k},{6 + k % 3},{5 + k % 2},{1.5}" for k in range(20)]
-    poses.write_text("\n".join(rows) + "\n")
-    assert plots.consistency(poses, tmp_path / "c.png").is_file()
-    conv = tmp_path / "convergence.csv"
-    conv.write_text("gn_step,inner,schedule,gap_trans_max_m,gap_rot_max_deg\n1,400,sweep,1e-2,0.5\n2,410,sweep,1e-6,1e-4\n")
-    assert plots.convergence(conv, tmp_path / "v.png").is_file()
-
-
-# ====================================================================== compare
-
-def _session(tmp_path, name, summary=None, manifest=None):
-    d = tmp_path / name
-    d.mkdir()
-    (d / "summary.yaml").write_text(yaml.safe_dump(summary or {}))
-    (d / "session.yaml").write_text(yaml.safe_dump(manifest or {}))
-    return d
-
-
-def test_compare_exclusion_rules(tmp_path):
-    """F1 (different odometry), F7 (graph shorter than 30 s) and F6 (GBP not converged) exclude a session."""
-    from compare_sessions import exclusion
-
-    drift = {"trans_sigma": 0.0, "yaw_bias_deg_per_m": 0.5, "yaw_sigma_deg_per_m": 0.5}
-    good = dict(poses={"trans_gap_max_m": 1e-7}, gbp={"gn_converged": True}, comparable_to_cslam=True)
-    assert exclusion(_session(tmp_path, "ok", good, {"drift": drift, "c1": {"max_s": None}})) is None
-    assert "odometry" in exclusion(_session(tmp_path, "nobias", {**good, "comparable_to_cslam": False}, {"drift": drift}))
-    assert "odometry" in exclusion(_session(tmp_path, "nodrift", {}, {"drift": {k: 0.0 for k in drift}}))
-    assert "cut" in exclusion(_session(tmp_path, "short", good, {"drift": drift, "c1": {"max_s": 10.0}}))
-    capped = dict(good, gbp={"gn_converged": False})
-    assert "converged" in exclusion(_session(tmp_path, "capped", capped, {"drift": drift}))
-    far = dict(good, poses={"trans_gap_max_m": 0.05})
-    assert "converged" in exclusion(_session(tmp_path, "far", far, {"drift": drift}))
-
-
 # ====================================================================== overseer
 
 @needs_c1
 def test_overseer_layers_from_csv(tmp_path):
-    """MethodLayer, BeliefLayer, ErrorLayer and the results HUD draw a C1 session and a cslam session in one
-    still; the C1 method tracks equal the CSV contents, beliefs exist for the C1 session only."""
-    from overseer_viz import OverseerFigure, RunData, make_layers
-    from overseer_viz.layers import BeliefLayer, MethodLayer
+    """MethodLayer, ErrorLayer and the results HUD draw a C1 session and a cslam session in one still, and the
+    GBP and belief layers draw the C1 session: the C1 method tracks equal the CSV contents, beliefs per rover."""
+    from visualization.overseer import OverseerFigure, RunData, make_layers
+    from visualization.overseer.layers import BeliefLayer, GbpLayer, MethodLayer
 
     data = RunData.load(RUN)
-    layers = make_layers("wireframe", ["estimates", "errors", "beliefs", "rovers"], results=[C1, SESSION])
+    layers = make_layers("wireframe", ["gbp", "beliefs", "estimates", "errors", "rovers"], gbp=C1,
+                         results=[C1, SESSION])
     figure = OverseerFigure(data, layers, "light")
     path = figure.save(600, tmp_path / "still")
     assert Path(path).is_file()
     methods = [layer for layer in layers if isinstance(layer, MethodLayer)]
-    assert {m for layer in methods for m in layer.shown} == {"phase_a", "gbp_c1", "reference_c1", "cslam"}
-    beliefs = [layer for layer in layers if isinstance(layer, BeliefLayer)]
-    assert sum(bool(layer.beliefs) for layer in beliefs) == 1
-    assert len(beliefs[0].beliefs) == len(data.cameras)
+    assert {m for layer in methods for m in layer.shown} == {"gbp_c1", "reference_c1", "cslam"}  # no Phase A
+    assert next(layer for layer in layers if isinstance(layer, GbpLayer)).method == "gbp_c1"
+    beliefs = next(layer for layer in layers if isinstance(layer, BeliefLayer))
+    assert len(beliefs.beliefs) == len(data.cameras)

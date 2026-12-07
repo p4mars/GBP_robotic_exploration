@@ -29,23 +29,7 @@ from cslam_bridge.evaluate import anchor_to_first, rmse, transform_points, umeya
 
 TRAJECTORIES, COVARIANCES, EVENTS, ALIGNMENT = "trajectories.csv", "covariances.csv", "events.csv", "alignment.csv"
 
-# One style per method everywhere (static figures and overseer videos, rule V-F4). Rover identity in videos
-# comes from the rover colours; there the method is told apart by linestyle and head marker.
-METHOD_STYLE = {
-    "odometry": dict(color="#8c8c8c", linestyle=(0, (2, 2)), marker="x"),
-    "phase_a": dict(color="#e69f00", linestyle=(0, (1, 1.5)), marker="s"),
-    "gbp_c1": dict(color="#0072b2", linestyle="-", marker="D"),
-    "reference_c1": dict(color="#56b4e9", linestyle=(0, (6, 2)), marker="+"),
-    "cslam": dict(color="#cc3311", linestyle=(0, (4, 2)), marker="o"),
-}
-
-METHOD_LABELS = {
-    "odometry": "odometry",
-    "phase_a": "GBP Phase A (frames)",
-    "gbp_c1": "GBP C1 (poses)",
-    "reference_c1": "C1 reference (centralized)",
-    "cslam": "Swarm-SLAM",
-}
+# Labels and line styles per method live in visualization/style.json (one look for every figure and video).
 ALL_ROVERS = -1
 _UPPER = np.triu_indices(6)
 POSE_COLS = ["x", "y", "z", "qx", "qy", "qz", "qw"]

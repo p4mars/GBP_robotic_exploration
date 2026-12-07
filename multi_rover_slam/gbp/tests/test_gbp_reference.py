@@ -264,3 +264,35 @@ def test_gauss_newton_marginals_equal_dense_inverse():
     cov = marginal_covariances(_factor(Lam), n, chunk=5)
     for v in range(n):
         np.testing.assert_allclose(cov[v], inv_dense[6 * v:6 * v + 6, 6 * v:6 * v + 6], rtol=1e-6, atol=1e-14)
+
+
+# ================================================================ N4: bias unknowns
+#   python3 -m pytest gbp/tests/test_gbp_reference.py -q -k bias
+
+def test_bias_reference_estimates_bias():
+    """With a different yaw bias per rover, the reference recovers each bias within 3 σ, reports positive
+    variances, and its pose NEES is far below the bias-ignoring graph's (the bias uncertainty now reaches
+    the poses)."""
+    from gbp.consistency import pose_consistency, summarize_consistency
+    from gbp.reference import gauss_newton_reference
+    from test_gbp_poses import BIAS_DEG, BIAS_DRIFT, biased_scene, build, small_shared_frame_scene
+    from cslam_bridge.odometry import drifted_odometry
+
+    gt, graph, truth = biased_scene()
+    out = {}
+    X, cov = gauss_newton_reference(graph, biases_out=out)
+    assert out["mean"].shape == out["var"].shape == (len(BIAS_DEG),)
+    assert np.all(out["var"] > 0)
+    assert np.all(np.abs(out["mean"] - truth) < 3 * np.sqrt(out["var"])), (out, truth)
+
+    X_true = np.array([gt[v.rover][v.frame] for v in graph.variables])
+    nees_var = summarize_consistency([], [], pose_consistency(graph, X_true, {"r": (np.array(X), cov)}),
+                                     ["r"])["poses"]["r"]["nees_mean"]
+    gt2, _, F, observations = small_shared_frame_scene(n_rovers=len(BIAS_DEG))
+    odom = [drifted_odometry(g, yaw_bias_deg_per_m=bd, seed=20 + i, **BIAS_DRIFT)
+            for i, (g, bd) in enumerate(zip(gt2, BIAS_DEG))]
+    ignore = build(odom, observations, F, BIAS_DRIFT, bias_mode="ignore")
+    X2, cov2 = gauss_newton_reference(ignore)
+    nees_ignore = summarize_consistency([], [], pose_consistency(ignore, X_true, {"r": (np.array(X2), cov2)}),
+                                        ["r"])["poses"]["r"]["nees_mean"]
+    assert nees_var < 0.5 * nees_ignore, (nees_var, nees_ignore)

@@ -769,3 +769,162 @@ def test_sweep_run_gbp_reaches_truth():
 
     with pytest.raises(ValueError):
         P.run_gbp(graph, schedule="bogus")
+
+
+# ====================================================================== bias (N4: yaw-bias variable per rover)
+#   python3 -m pytest gbp/tests/test_gbp_poses.py -q -k bias
+#   guide: docs/coding_guide_n4_bias_variable.md, Steps 2, 4, 5
+
+from cslam_bridge.odometry import drifted_odometry  # noqa: E402
+from gbp.factors import BiasedOdometryFactor  # noqa: E402
+
+BIAS_DEG = (1.0, -0.5, 0.5)                     # different per rover, so the biases are observable
+BIAS_DRIFT = {"trans_sigma": 0.01, "yaw_sigma_deg_per_m": 0.5}   # the random part the factors model
+BIAS_PRIOR = np.deg2rad(2.0)                    # rad/m, wide enough not to pull the estimates
+
+
+def biased_scene(bias_deg=BIAS_DEG, seed=20):
+    """Small synthetic scene (3 rovers x 8 keyframes) whose odometry has a different yaw bias per rover,
+    with the graph built with bias_mode="variable". Returns (gt, graph, true biases in rad/m)."""
+    gt, _, F, observations = small_shared_frame_scene(n_rovers=len(bias_deg))
+    odom = [drifted_odometry(g, yaw_bias_deg_per_m=bd, seed=seed + i, **BIAS_DRIFT)
+            for i, (g, bd) in enumerate(zip(gt, bias_deg))]
+    graph = build(odom, observations, F, BIAS_DRIFT, bias_mode="variable", bias_prior_sigma=BIAS_PRIOR)
+    return gt, graph, np.deg2rad(np.array(bias_deg))
+
+
+def test_bias_build_structure():
+    """One bias per rover; every odometry node is (x_a, x_b, beta_rover) with the random-part covariance;
+    sighting nodes have no bias; each bias knows exactly its rover's chain."""
+    _, graph, _ = biased_scene()
+    assert [bv.rover for bv in graph.biases] == list(range(len(BIAS_DEG)))
+    for i, bv in enumerate(graph.biases):
+        assert bv.factor_ids == graph.chains[i]
+        assert bv.mean == 0.0 and np.isclose(bv.prior_sigma, BIAS_PRIOR)
+    for fn in graph.factors:
+        if fn.kind == "odom":
+            (f, swapped), = fn.measurements
+            assert isinstance(f, BiasedOdometryFactor) and not swapped
+            assert fn.c == graph.variables[fn.a].rover == graph.variables[fn.b].rover
+            assert f.b.shape == (6,) and np.abs(f.b).max() > 0
+        else:
+            assert fn.c is None
+    # the covariance is the "ignore" one (random part only)
+    gt, _, F, observations = small_shared_frame_scene(n_rovers=len(BIAS_DEG))
+    odom = [drifted_odometry(g, yaw_bias_deg_per_m=bd, seed=20 + i, **BIAS_DRIFT)
+            for i, (g, bd) in enumerate(zip(gt, BIAS_DEG))]
+    ignore = build(odom, observations, F, BIAS_DRIFT, bias_mode="ignore")
+    for fn, fi in zip(graph.factors, ignore.factors):
+        if fn.kind == "odom":
+            np.testing.assert_allclose(fn.measurements[0][0].cov, fi.measurements[0][0].cov)
+
+
+def test_bias_linearize_dimensions():
+    """After linearize: odometry nodes 13-D, sighting nodes 12-D; bias prior w = 1/σ² centred on the mean;
+    bias messages reset."""
+    _, graph, _ = biased_scene()
+    for fn in graph.factors:
+        fn.msg_to_c = Gaussian(np.ones(1), np.ones((1, 1)))
+    P.linearize(graph)
+    for fn in graph.factors:
+        n = 13 if fn.kind == "odom" else 12
+        assert fn.linear.eta.shape == (n,) and fn.linear.Lam.shape == (n, n)
+        assert not fn.msg_to_c.Lam.any() and not fn.inbox_c.Lam.any()
+    for bv in graph.biases:
+        np.testing.assert_allclose(bv.prior.Lam, [[1 / BIAS_PRIOR ** 2]])
+        np.testing.assert_allclose(bv.prior.eta, [0.0])
+        np.testing.assert_allclose(bv.belief.Lam, bv.prior.Lam)
+
+
+def test_bias_node_message_is_the_marginal():
+    """node_message = marginal of (linear + incoming) on the kept block, computed by full inversion;
+    on a 12-D node it is gbp.gbp.factor_message."""
+    rng = np.random.default_rng(7)
+    A = rng.normal(size=(13, 13))
+    linear = Gaussian(rng.normal(size=13), A @ A.T + 13 * np.eye(13))
+    in_a, in_b = random_spd_gaussian(1), random_spd_gaussian(2)
+    in_c = Gaussian(rng.normal(size=1), np.array([[3.0]]))
+    blocks = {"a": (P.A_IDX, in_a), "b": (P.B_IDX, in_b), "c": (P.C_IDX, in_c)}
+    for keep in ("a", "b", "c"):
+        incoming = [blk for name, blk in blocks.items() if name != keep]
+        msg = P.node_message(linear, incoming, blocks[keep][0])
+        g = linear.copy()
+        for idx, m in incoming:
+            g.eta[idx] += m.eta
+            g.Lam[np.ix_(idx, idx)] += m.Lam
+        cov = np.linalg.inv(g.Lam)
+        mu = cov @ g.eta
+        k = blocks[keep][0]
+        expected_Lam = np.linalg.inv(cov[np.ix_(k, k)])
+        np.testing.assert_allclose(msg.Lam, expected_Lam, rtol=1e-8)
+        np.testing.assert_allclose(msg.eta, expected_Lam @ mu[k], rtol=1e-8)
+
+    lin12 = Gaussian(linear.eta[:12].copy(), linear.Lam[:12, :12].copy())
+    assert_gaussian_equal(P.node_message(lin12, [(P.A_IDX, in_a)], P.B_IDX),
+                          factor_message(lin12, incoming=in_a, to_first=False), atol=1e-9)
+
+
+def joint_solution(graph):
+    """Solve of the linearized joint system (poses then biases), via gbp.reference."""
+    from gbp.reference import joint_system_sparse
+    from scipy.sparse.linalg import spsolve
+    eta, Lam = joint_system_sparse(graph)
+    return spsolve(Lam.tocsc(), eta)
+
+
+def test_bias_sweep_matches_joint_solve():
+    """The sweep schedule with bias nodes reaches the exact joint solution (poses and biases)."""
+    _, graph, _ = biased_scene()
+    P.linearize(graph)
+    mu = joint_solution(graph)
+    sweep_inner_loop(graph, tol=1e-12, max_rounds=5000)
+    n = 6 * len(graph.variables)
+    for v_id, v in enumerate(graph.variables):
+        np.testing.assert_allclose(v.belief.mean(), mu[6 * v_id:6 * v_id + 6], atol=1e-8)
+    for i, bv in enumerate(graph.biases):
+        np.testing.assert_allclose(bv.belief.mean()[0], mu[n + i], atol=1e-9)
+
+
+def test_bias_local_chain_equals_sweep():
+    """Without biases, the exact local solve of a chain gives the sweep's beliefs (means and covariances)."""
+    _, g_local = chain_graph()
+    _, g_sweep = chain_graph()
+    P.linearize(g_local)
+    P.linearize(g_sweep)
+    P.local_round(g_local)
+    P.sweep_round(g_sweep)
+    for v, w in zip(g_local.variables, g_sweep.variables):
+        np.testing.assert_allclose(v.belief.mean(), w.belief.mean(), atol=1e-9)
+        np.testing.assert_allclose(v.belief.cov(), w.belief.cov(), rtol=1e-6, atol=1e-14)
+
+
+def test_bias_local_matches_joint_solve():
+    """The local schedule (exact per rover, GBP between rovers) reaches the exact joint solution."""
+    _, graph, _ = biased_scene()
+    P.linearize(graph)
+    mu = joint_solution(graph)
+    for _ in range(2000):
+        if P.local_round(graph) < 1e-12:
+            break
+    else:
+        raise AssertionError("local rounds did not converge")
+    n = 6 * len(graph.variables)
+    for v_id, v in enumerate(graph.variables):
+        np.testing.assert_allclose(v.belief.mean(), mu[6 * v_id:6 * v_id + 6], atol=1e-8)
+    for i, bv in enumerate(graph.biases):
+        np.testing.assert_allclose(bv.belief.mean()[0], mu[n + i], atol=1e-9)
+
+
+@pytest.mark.parametrize("schedule", ["local", "sweep"])
+def test_bias_run_gbp_matches_reference(schedule):
+    """run_gbp with biases = gauss_newton_reference (poses and biases); flooding is refused."""
+    from gbp.reference import gauss_newton_reference
+    _, graph, _ = biased_scene()
+    out = {}
+    X_ref, _ = gauss_newton_reference(graph, biases_out=out)
+    X = P.run_gbp(graph, schedule=schedule, tol=1e-12)
+    for a, b in zip(X, X_ref):
+        assert np.abs(log(inv(b) @ a)).max() < 1e-6
+    np.testing.assert_allclose([bv.mean for bv in graph.biases], out["mean"], atol=1e-7)
+    with pytest.raises(ValueError):
+        P.run_gbp(biased_scene()[1], schedule="flood")

@@ -356,3 +356,48 @@ def test_odometry_linearize_pulls_back():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+# ================================================================ N4: biased odometry factor
+#   python3 -m pytest gbp/tests/test_gbp_factors.py -q -k bias
+#   guide: docs/coding_guide_n4_bias_variable.md, Step 1
+
+def test_bias_direction_matches_drift():
+    """A bias-only drift moves the segment's relative motion by beta * b, to first order: sign and lever
+    arm of odometry_bias_direction."""
+    poses = segment_poses()
+    bias_deg = 2.0
+    e = drift_errors(poses, 1, trans_sigma=0.0, yaw_sigma_deg_per_m=0.0, yaw_bias_deg_per_m=bias_deg)[0]
+    b = Fm.odometry_bias_direction(steps_of(poses))
+    np.testing.assert_allclose(np.deg2rad(bias_deg) * b, e, atol=0.03 * np.abs(e).max())
+
+
+def test_bias_residual_zero_at_true_bias():
+    """At the true poses, the residual with the true bias is ~0 (second order); with beta = 0 it is the
+    bias error itself."""
+    poses = segment_poses()
+    beta = np.deg2rad(2.0)
+    odom = drifted_odometry(poses, trans_sigma=0.0, yaw_sigma_deg_per_m=0.0, yaw_bias_deg_per_m=2.0)
+    f = Fm.BiasedOdometryFactor(z=odom[-1], cov=random_cov(), b=Fm.odometry_bias_direction(steps_of(poses)))
+    X_a, X_b = poses[0], poses[-1]
+    r0 = f.residual(X_a, X_b, 0.0)
+    assert np.abs(r0).max() > 1e-3
+    assert np.abs(f.residual(X_a, X_b, beta)).max() < 0.03 * np.abs(r0).max()
+
+
+def test_bias_linearize_pose_block_and_bias_column():
+    """With b = 0 the 13-D Gaussian is OdometryFactor's 12-D one plus an empty bias row/column; at
+    X_b = X_a @ z the bias column of the Jacobian is b."""
+    f12, X_a, z = odometry_factor()
+    f13 = Fm.BiasedOdometryFactor(z=f12.z, cov=f12.cov, b=np.zeros(6))
+    X_b = X_a @ z @ exp(RNG.normal(0, 0.01, 6))
+    eta12, Lam12 = f12.linearize(X_a, X_b)
+    eta13, Lam13 = f13.linearize(X_a, X_b, 0.0)
+    assert eta13.shape == (13,) and Lam13.shape == (13, 13)
+    np.testing.assert_allclose(eta13[:12], eta12, rtol=1e-6, atol=1e-9)
+    np.testing.assert_allclose(Lam13[:12, :12], Lam12, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(Lam13[12], 0.0, atol=1e-9)
+
+    b = RNG.normal(0, 0.05, 6)
+    f13 = Fm.BiasedOdometryFactor(z=f12.z, cov=f12.cov, b=b)
+    J = f13.jacobian(X_a, X_a @ z, 0.0, 1e-6)
+    np.testing.assert_allclose(J[:, 12], b, atol=1e-6)

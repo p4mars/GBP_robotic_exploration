@@ -68,19 +68,25 @@ def _mean_inside(values: list[float], dof: int) -> tuple[float, float]:
 
 def odometry_consistency(
     graph: PoseGraph,
-    X_true: np.ndarray          # (V,4,4) true pose of every variable (evaluation.pose_ground_truth)
-    ) -> list[dict]:            # one row per odometry factor
+    X_true: np.ndarray,                     # (V,4,4) true pose of every variable (evaluation.pose_ground_truth)
+    true_bias: list[float] | None = None    # per rover true yaw bias [rad/m], for biased odometry factors
+    ) -> list[dict]:                        # one row per odometry factor
     """
     Every odometry factor's residual at the true poses against its covariance.
     The residual r = log(inv(z) @ inv(x_a) @ x_b) at the truth is minus the odometry error over the
-    segment, and NEES is blind to the sign.
+    segment, and NEES is blind to the sign. Biased odometry factors (N4) are evaluated at the true bias
+    (0 if true_bias is None), so only their random part remains.
     """
     rows = []
     for fn in graph.factors:
         if fn.kind != "odom":
             continue
         f, _ = fn.measurements[0]
-        r = f.residual(X_true[fn.a], X_true[fn.b])
+        if fn.c is None:
+            r = f.residual(X_true[fn.a], X_true[fn.b])
+        else:
+            beta = 0.0 if true_bias is None else float(true_bias[fn.c])
+            r = f.residual(X_true[fn.a], X_true[fn.b], beta)
         full, rot, trans = split_nees(r, f.cov)
         va, vb = graph.variables[fn.a], graph.variables[fn.b]
         rows.append(dict(
