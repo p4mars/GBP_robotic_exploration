@@ -83,6 +83,10 @@ def main() -> None:
     parser.add_argument("--fov-range-m", type=float, default=4.0, help="distance at which the camera FOV fades out [m]")
     parser.add_argument("--photo-alpha", type=float, default=0.75,
                         help="opacity of the rendered image under the grid with --background both")
+    parser.add_argument("--factor-graph", choices=("all", "flash", "none"), default="all",
+                        help="GBP factors: accumulated graph plus flashes of new factors, flashes only, or neither")
+    parser.add_argument("--scale", type=float, default=1.0,
+                        help="output resolution relative to the overseer image (2 = 2560x1440 for 1280x720)")
     parser.add_argument("--speed", type=float, default=1.0, help="playback speed relative to simulation time")
     parser.add_argument("--style", choices=sorted(STYLES), default="light")
     parser.add_argument("--no-legend", action="store_true")
@@ -104,8 +108,9 @@ def main() -> None:
     layers = make_layers(args.background, overlays, session=session, gbp=gbp, results=results,
                          methods=args.methods.split(",") if args.methods else None, align=args.align,
                          with_odometry=args.with_odometry, grid_m=args.grid_m, trail_s=args.trail_s,
-                         fov_range_m=args.fov_range_m, photo_alpha=args.photo_alpha)
-    figure = OverseerFigure(data, layers, args.style, legend=not args.no_legend)
+                         fov_range_m=args.fov_range_m, photo_alpha=args.photo_alpha,
+                         factor_graph=args.factor_graph)
+    figure = OverseerFigure(data, layers, args.style, legend=not args.no_legend, scale=args.scale)
 
     shown_gbp = gbp if any(o in overlays for o in ("gbp", "beliefs")) else None
     video = args.out or data.run_dir / "viz" / f"{output_stem(session, shown_gbp, *results)}.mp4"

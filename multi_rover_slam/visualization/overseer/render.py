@@ -83,6 +83,7 @@ def make_layers(
     trail_s: float | None = None,
     fov_range_m: float = 4.0,
     photo_alpha: float = 0.75,
+    factor_graph: str = "all",
 ) -> list[Layer]:
     """Layers in drawing order: background, then overlays, then the HUDs.
 
@@ -113,7 +114,7 @@ def make_layers(
         "ground_truth": lambda: [GroundTruthLayer(trail_s=trail_s)],
         "odometry": lambda: [OdometryLayer(gbp=gbp, session=session)],
         "slam": lambda: [SlamLayer(session)],
-        "gbp": lambda: [GbpLayer(gbp, align=align)],
+        "gbp": lambda: [GbpLayer(gbp, align=align, graph=factor_graph)],
         "beliefs": lambda: [BeliefLayer(gbp, align=align)],
         "estimates": lambda: [MethodLayer(r, methods=methods, align=align, with_odometry=with_odometry)
                               for r in results],
@@ -134,15 +135,16 @@ class OverseerFigure:
     """One matplotlib figure, pixel-aligned with the overseer image, redrawn per frame."""
 
     def __init__(self, data: RunData, layers: list[Layer], style: str | Style = "light", *, legend: bool = True,
-                 dpi: int = 100):
+                 dpi: int = 100, scale: float = 1.0):
+        """``scale`` multiplies the output resolution (overseer image size) at an unchanged layout."""
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.figure import Figure
 
         self.data, self.layers = data, layers
         self.style = STYLES[style] if isinstance(style, str) else style
         width, height = data.overseer.resolution
-        self.size = (width, height)
-        self.fig = Figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor=self.style.background)
+        self.size = (round(width * scale), round(height * scale))
+        self.fig = Figure(figsize=(width / dpi, height / dpi), dpi=dpi * scale, facecolor=self.style.background)
         self.canvas = FigureCanvasAgg(self.fig)
         ax = self.fig.add_axes((0.0, 0.0, 1.0, 1.0))
         ax.set_xlim(0, width)

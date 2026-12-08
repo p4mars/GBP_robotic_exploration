@@ -46,6 +46,8 @@ ALIGN_MODES = ("umeyama", "anchor")
 """World placement of every estimate: fitted as the joint ATE (``umeyama``) or exact (``anchor``)."""
 
 GBP_METHODS = ("gbp_c1", "reference_c1")
+GRAPH_MODES = ("all", "flash", "none")
+"""GbpLayer factors: accumulated graph plus flashes, flashes only, or neither."""
 """Methods a GBP session may hold, newest first; :class:`GbpLayer` draws the first one present."""
 
 
@@ -413,15 +415,18 @@ class GbpLayer(Layer):
 
     Draws the newest GBP method in the session (:data:`GBP_METHODS`). The factor graph is every sighting factor
     so far as a faint dash-dot edge between the two keyframe estimates it connects; each new factor flashes in
-    the observer's (sender's) colour for ``flash_s``.
+    the observer's (sender's) colour for ``flash_s``. ``graph``: ``"all"`` (graph and flashes), ``"flash"``
+    (flashes only) or ``"none"``.
     """
 
     zorder = 4.5
 
-    def __init__(self, session: str | Path, *, align: str = "umeyama", graph: bool = True, flash_s: float = 0.4):
+    def __init__(self, session: str | Path, *, align: str = "umeyama", graph: str = "all", flash_s: float = 0.4):
         if align not in ALIGN_MODES:
             raise ValueError(f"align must be one of {ALIGN_MODES}, got {align!r}")
-        self.session, self.align, self.show_graph, self.flash_s = Path(session), align, graph, flash_s
+        if graph not in GRAPH_MODES:
+            raise ValueError(f"graph must be one of {GRAPH_MODES}, got {graph!r}")
+        self.session, self.align, self.graph, self.flash_s = Path(session), align, graph, flash_s
 
     def setup(self, ax, ctx):
         super().setup(ax, ctx)
@@ -458,10 +463,11 @@ class GbpLayer(Layer):
             uv = self.ctx.project(frame, positions[:_upto(frames, frame)])
             line.set_data(uv[:, 0], uv[:, 1])
             head.set_data(uv[-1:, 0], uv[-1:, 1])
-        if not self.show_graph or not len(self.edge_frames):
+        if self.graph == "none" or not len(self.edge_frames):
             return
-        segs, keep = self._project_segments(frame, self.edge_points[:_upto(self.edge_frames, frame)])
-        self.graph_lines.set_segments(segs[keep])
+        if self.graph == "all":
+            segs, keep = self._project_segments(frame, self.edge_points[:_upto(self.edge_frames, frame)])
+            self.graph_lines.set_segments(segs[keep])
         lo, hi = np.searchsorted(self.edge_frames, (frame - self.flash_n, frame), side="right")
         segs, keep = self._project_segments(frame, self.edge_points[lo:hi])
         alpha = self.flash_alpha * (1.0 - (frame - self.edge_frames[lo:hi]) / self.flash_n)
@@ -473,12 +479,13 @@ class GbpLayer(Layer):
         style, c = S.method_style(self.method), self.ctx.style.text
         handles = [Line2D([], [], color=c, linewidth=1.3, linestyle=style["linestyle"], marker="s",
                           markerfacecolor="none", markevery=[-1], label=style["label"])]
-        if self.show_graph and len(self.edge_frames):
+        if self.graph != "none" and len(self.edge_frames):
             fg = S.factor_graph()
-            handles += [Line2D([], [], color=c, linewidth=fg["linewidth"] + 0.3, linestyle=fg["linestyle"],
-                               alpha=min(1.0, 2 * fg["alpha"]), label=f"{style['label']} factor graph"),
-                        Line2D([], [], color=c, linewidth=fg["flash_linewidth"], alpha=fg["flash_alpha"],
-                               label="new factor (sender colour)")]
+            if self.graph == "all":
+                handles.append(Line2D([], [], color=c, linewidth=fg["linewidth"] + 0.3, linestyle=fg["linestyle"],
+                                      alpha=min(1.0, 2 * fg["alpha"]), label=f"{style['label']} factor graph"))
+            handles.append(Line2D([], [], color=c, linewidth=fg["flash_linewidth"], alpha=fg["flash_alpha"],
+                                  label="new factor (sender colour)"))
         return handles
 
     def _setup_graph(self, res, rover_of: dict[int, int]) -> None:

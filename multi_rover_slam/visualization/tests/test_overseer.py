@@ -253,6 +253,26 @@ def test_gbp_layer_draws_estimate_graph_and_flashes(tmp_path):
     assert len([a for a in figure.ax.artists if a.__class__.__name__ == "Legend"]) == 1  # the layer legend
 
 
+def test_flash_only_factors_at_double_resolution(tmp_path):
+    pytest.importorskip("matplotlib")
+    from visualization.overseer import OverseerFigure, RunData, make_layers
+    from visualization.overseer.layers import GbpLayer
+
+    run = _write_run(tmp_path)
+    data = RunData.load(run)
+    layers = make_layers("wireframe", ("gbp", "rovers"), gbp=_write_gbp_session(run), factor_graph="flash")
+    figure = OverseerFigure(data, layers, scale=2.0)
+    gbp = next(layer for layer in layers if isinstance(layer, GbpLayer))
+    image = figure.draw(2)
+    w, h = data.overseer.resolution
+    assert figure.size == (2 * w, 2 * h) and image.shape[:2] == (2 * h, 2 * w)
+    assert len(gbp.graph_lines.get_segments()) == 0 and len(gbp.flash_lines.get_segments()) == 2
+    labels = [h.get_label() for h in gbp.legend()]
+    assert "new factor (sender colour)" in labels and not any("factor graph" in lab for lab in labels)
+    with pytest.raises(ValueError):
+        GbpLayer(run, graph="sometimes")
+
+
 def test_latest_gbp_session_and_output_names(tmp_path):
     from visualization.overseer import latest_gbp_session, output_stem
 
