@@ -447,7 +447,9 @@ class GbpLayer(Layer):
         self.graph_lines = LineCollection([], colors=[_with_alpha(ctx.style.text, fg["alpha"])],
                                           linewidths=fg["linewidth"], linestyles=fg["linestyle"],
                                           zorder=self.zorder - 0.2)
-        self.flash_lines = LineCollection([], linewidths=2.0, capstyle="round", zorder=self.zorder + 0.2)
+        self.flash_lines = LineCollection([], linewidths=fg["flash_linewidth"], capstyle="round",
+                                          zorder=self.zorder + 0.2)
+        self.flash_alpha = fg["flash_alpha"]
         ax.add_collection(self.graph_lines)
         ax.add_collection(self.flash_lines)
 
@@ -462,7 +464,7 @@ class GbpLayer(Layer):
         self.graph_lines.set_segments(segs[keep])
         lo, hi = np.searchsorted(self.edge_frames, (frame - self.flash_n, frame), side="right")
         segs, keep = self._project_segments(frame, self.edge_points[lo:hi])
-        alpha = 1.0 - (frame - self.edge_frames[lo:hi]) / self.flash_n
+        alpha = self.flash_alpha * (1.0 - (frame - self.edge_frames[lo:hi]) / self.flash_n)
         colors = [_with_alpha(self.ctx.colors[s], a) for s, a in zip(self.edge_senders[lo:hi], alpha)]
         self.flash_lines.set_segments(segs[keep])
         self.flash_lines.set_color([c for c, k in zip(colors, keep) if k])
@@ -475,7 +477,8 @@ class GbpLayer(Layer):
             fg = S.factor_graph()
             handles += [Line2D([], [], color=c, linewidth=fg["linewidth"] + 0.3, linestyle=fg["linestyle"],
                                alpha=min(1.0, 2 * fg["alpha"]), label=f"{style['label']} factor graph"),
-                        Line2D([], [], color=c, linewidth=2.0, label="new factor (sender colour)")]
+                        Line2D([], [], color=c, linewidth=fg["flash_linewidth"], alpha=fg["flash_alpha"],
+                               label="new factor (sender colour)")]
         return handles
 
     def _setup_graph(self, res, rover_of: dict[int, int]) -> None:
@@ -676,8 +679,11 @@ class ObservationLayer(Layer):
 
     def setup(self, ax, ctx):
         super().setup(ax, ctx)
-        self.visible = LineCollection([], linewidths=1.3, zorder=self.zorder)
-        self.occluded = LineCollection([], linewidths=0.9, linestyles=(0, (3, 3)), zorder=self.zorder)
+        ob = S.observation()
+        self.alphas = ob["alpha"], ob["occluded_alpha"]
+        self.visible = LineCollection([], linewidths=ob["linewidth"], zorder=self.zorder)
+        self.occluded = LineCollection([], linewidths=ob["occluded_linewidth"], linestyles=(0, (3, 3)),
+                                       zorder=self.zorder)
         ax.add_collection(self.visible)
         ax.add_collection(self.occluded)
 
@@ -686,7 +692,8 @@ class ObservationLayer(Layer):
         rows = obs.at(frame)
         observer, target = obs.observer[rows], obs.target[rows]
         in_fov, visible = obs.in_fov[rows], obs.visible[rows]
-        for artist, mask, alpha in ((self.visible, in_fov & visible, 0.9), (self.occluded, in_fov & ~visible, 0.45)):
+        for artist, mask, alpha in ((self.visible, in_fov & visible, self.alphas[0]),
+                                    (self.occluded, in_fov & ~visible, self.alphas[1])):
             o, t = observer[mask], target[mask]
             a, b = data.rover_pos[frame, o], data.rover_pos[frame, t]
             a, b = shorten_segments(a, b, data.radius_m[o], data.radius_m[t])
@@ -698,8 +705,10 @@ class ObservationLayer(Layer):
 
     def legend(self):
         c = self.ctx.style.text
-        return [Line2D([], [], color=c, linewidth=1.3, label="sees rover (observer colour)"),
-                Line2D([], [], color=c, linewidth=0.9, linestyle=(0, (3, 3)), alpha=0.6, label="in FOV, occluded")]
+        ob = S.observation()
+        return [Line2D([], [], color=c, linewidth=ob["linewidth"], alpha=ob["alpha"], label="sees rover (observer colour)"),
+                Line2D([], [], color=c, linewidth=ob["occluded_linewidth"], linestyle=(0, (3, 3)),
+                       alpha=ob["occluded_alpha"], label="in FOV, occluded")]
 
 
 class RoverLayer(Layer):

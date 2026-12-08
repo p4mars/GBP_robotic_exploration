@@ -67,6 +67,11 @@ def factor_graph() -> dict:
     return style
 
 
+def observation() -> dict:
+    """Widths and opacities of the overseer's per-frame "sees rover" lines."""
+    return dict(_style()["observation"])
+
+
 def rc() -> dict:
     """matplotlib rcParams of the static figures."""
     return dict(_style()["figure"]["rc"])

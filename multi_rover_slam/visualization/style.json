@@ -19,7 +19,9 @@
     "phase_a": {"label": "GBP (frames, deprecated)", "linestyle": [0, [1.0, 1.6]], "color": "#e69f00", "marker": "s"}
   },
 
-  "factor_graph": {"linestyle": "-.", "linewidth": 0.5, "alpha": 0.1},
+  "observation": {"linewidth": 0.9, "alpha": 0.5, "occluded_linewidth": 0.7, "occluded_alpha": 0.3},
+
+  "factor_graph": {"linestyle": "-.", "linewidth": 0.5, "alpha": 0.1, "flash_linewidth": 1.2, "flash_alpha": 0.55},
 
   "figure": {
     "dpi": 720,
