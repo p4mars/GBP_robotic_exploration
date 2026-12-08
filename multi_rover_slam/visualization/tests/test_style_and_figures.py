@@ -60,7 +60,9 @@ def test_trajectory_figures_for_slam_and_gbp(tmp_path, method):
     else:
         assert T._short(method) == "GBP" and "SLAM" not in labels["optimized"]
         assert len(T._loop_closure_points(result, method)) == 0                 # loop closures belong to SLAM
-        assert not any("SLAM" in v or "LC" in k for k, v in T._setup_lines(result, None, method))
+        rows = dict(T._setup_lines(result, None, method))
+        assert rows.pop("Eval. points").endswith("(SLAM keyframes)")             # scored where SLAM is (F2)
+        assert not any("SLAM" in v or "LC" in k for k, v in rows.items())
 
 
 def test_gbp_figures_write_from_csv_inputs(tmp_path):

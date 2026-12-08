@@ -148,7 +148,7 @@ ax.text(30.0, 7.0, "descriptors\nmatches\nloop closures\npose graphs\nheartbeats
 
 # outputs + evaluation
 box(17.5, 1.2, 22.5, 3.2, "cslam logs", "pose graphs (g2o)\nkeyframe timestamps", "data", size=10)
-box(23.5, 1.2, 28.5, 3.2, "eval_slam", "ATE vs. ground truth\ntrajectory + loop-closure plots", "ours", size=10)
+box(23.5, 1.2, 28.5, 3.2, "eval_session", "ATE vs. ground truth\ntrajectory + loop-closure plots", "ours", size=10)
 arrow((20.0, 4.95), (20.0, 3.25))
 arrow((22.55, 2.2), (23.45, 2.2))
 polyline([(2.65, 0.95), (2.65, 0.3), (26.0, 0.3), (26.0, 1.15)], label="ground truth", lxy=(8.0, 0.3))

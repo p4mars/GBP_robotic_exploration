@@ -67,7 +67,7 @@ ros2 launch multi_rover_slam/cslam_bridge/launch/srb_rgbd.launch.py session:=$RU
 ```
 
 ```bash
-python3 multi_rover_slam/tools/eval_slam.py $RUN/slam/latest
+python3 multi_rover_slam/tools/eval_session.py $RUN/slam/latest
 ```
 
 ## 3b. Second pass: the real test with RTAB-Map visual odometry
@@ -89,7 +89,7 @@ ros2 launch multi_rover_slam/cslam_bridge/launch/srb_rgbd.launch.py session:=$RU
 ```
 
 ```bash
-python3 multi_rover_slam/tools/eval_slam.py $RUN/slam/latest
+python3 multi_rover_slam/tools/eval_session.py $RUN/slam/latest
 ```
 
 ## What to expect and watch

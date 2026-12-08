@@ -8,7 +8,7 @@
             pipeline.log       console output of slam_pipeline.bash
             bags/r<id>/        rosbags replayed in this session
             logs/              cslam logs (<date>_experiment_robot_<id>/<date>/...)
-            ate.csv, summary.yaml, lc_accuracy.csv, lc_funnel.csv, vo_health.csv, *.png   (eval_slam.py)
+            ate.csv, summary.yaml, lc_accuracy.csv, lc_funnel.csv, vo_health.csv, *.png   (eval_session.py)
 
 Every session owns its bags, so a new conversion never overwrites the bags of an
 earlier session (or of one that is still replaying), and the evaluation reads the

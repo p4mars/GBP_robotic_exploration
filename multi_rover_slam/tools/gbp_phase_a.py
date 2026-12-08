@@ -46,7 +46,6 @@ from gbp.gbp import Comm, GBPGraph, build_graph, run_gbp  # noqa: E402
 from gbp.init import initialize  # noqa: E402
 from gbp.lie import inv, log  # noqa: E402
 from gbp.reference import solve_reference  # noqa: E402
-from visualization.trajectories import plot_trajectories_indiv  # noqa: E402
 
 GBP_DIR = "gbp"
 NAME_FORMAT = "%y-%m-%d_%H-%M"
@@ -281,8 +280,6 @@ def evaluate_phase_a(args) -> None:
     cslam = evaluate(result["data"].streams, sessions.logs_dir(cslam_session), sessions.bags_dir(cslam_session))
     gbp_eval = trajectory_eval(result, cslam)
     write_ate_csv(gbp_eval, out / "ate.csv")
-    scene = yaml.safe_load((run_dir / "scene.yaml").read_text())
-    plot_trajectories_indiv(gbp_eval, out / "trajectories_indiv.png", scene, run_dir, method="phase_a")
 
     comm = result["comm"]
     others = rows[1:]
@@ -301,6 +298,9 @@ def evaluate_phase_a(args) -> None:
                             backend="gbp_frames", odom="gt_drift", cslam_session=cslam_session.name,
                             drift=drift, observations=obs_kwargs, gbp={**gbp_kwargs, "prior_sigma": PRIOR_SIGMA,
                                                        "weak_prior_sigma": WEAK_PRIOR_SIGMA})
+    # after session.yaml / summary.yaml / estimate.npz: the figure's setup rows come from them
+    from eval_session import plot_gbp_session  # noqa: E402   same figure as tools/eval_session.py
+    plot_gbp_session(gbp_eval, out, run_dir, "phase_a")
 
     from gbp.export import export_session  # noqa: E402   common CSV results (gbp.results)
     export_session(out)

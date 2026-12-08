@@ -5,6 +5,10 @@ They draw a :class:`cslam_bridge.evaluate.Evaluation`: ground truth, odometry an
 ``method`` says whose estimate it is (``cslam`` = Swarm-SLAM, ``gbp_c1`` = GBP, see ``style.json``): it sets
 the estimate's line style and every label, so the same function draws SLAM and GBP sessions. Loop closures
 belong to SLAM and are only drawn for it.
+
+ATE numbers: per rover, odometry and estimate are both anchored at the rover's first ground-truth pose, so
+they compare directly; "joint" is the estimate after one alignment for all rovers (as drawn), which also
+counts errors between the rovers' frames.
 """
 
 from __future__ import annotations
@@ -102,7 +106,8 @@ def _setup_lines(result: Evaluation, scene: dict | None, method: str = SLAM) -> 
         if cams:
             w, h = cams.get("resolution", ("?", "?"))
             rows.append(("Camera", f"RGB-D {w}×{h}, {cams.get('hfov_deg', '?'):g}° HFOV"))
-    rows.append(("Keyframes", f"{sum(len(t.keys) for t in result.tracks)}"))
+    n_points = sum(len(t.keys) for t in result.tracks)
+    rows.append(("Keyframes", f"{n_points}") if method == SLAM else ("Eval. points", f"{n_points} (SLAM keyframes)"))
     if method == SLAM:
         rows.insert(len(rows) - 1, ("Merged rovers", f"{sum(t.merged for t in result.tracks)} / {len(result.tracks)}"))
         rows.append(("Inter-robot LC", f"{len(result.loop_closures)}"))
@@ -142,18 +147,25 @@ def _run_info(result: Evaluation, run_dir: Path | None, session_dir: Path | None
 
 def _mean_m(values) -> str:
     values = [v for v in values if np.isfinite(v)]
-    return f"{np.mean(values):.2f} m" if values else "–"
+    return _m(float(np.mean(values))) if values else "–"
+
+
+def _m(value: float, unit: str = " m") -> str:
+    """Metres, with a third decimal below 0.1 m so centimetre-level errors stay distinguishable."""
+    return "–" if not np.isfinite(value) else f"{value:.{3 if abs(value) < 0.1 else 2}f}{unit}"
 
 
 # ====================================================================== figures
 
 def plot_trajectories_indiv(result: Evaluation, path: str | Path, scene: dict | None = None,
                             run_dir: str | Path | None = None, session_dir: str | Path | None = None,
-                            max_cols: int = 5, method: str = SLAM) -> None:
+                            max_cols: int = 5, method: str = SLAM,
+                            extra_rows: list[tuple[str, str]] | None = None) -> None:
     """One top-down panel per rover (GT / odometry / estimate), up to ``max_cols`` per row, on shared axes.
 
     A header holds the title, the setup (``scene`` = the run's ``scene.yaml``; ``run_dir`` adds the simulation
-    time, ``session_dir`` the odometry source and SLAM time) and the legend. Each panel is titled with a hollow
+    time, ``session_dir`` the odometry source and SLAM time, ``extra_rows`` any further ``(key, value)`` rows)
+    and the legend. Each panel is titled with a hollow
     dot in the rover's colour, the reference for every other figure. For SLAM, black circles mark the rover's
     keyframes that take part in an inter-robot loop closure.
     """
@@ -183,7 +195,17 @@ def plot_trajectories_indiv(result: Evaluation, path: str | Path, scene: dict | 
     # Absolute layout in inches.
     fig_w, left, right, gap_x = 13.0, 0.75, 0.25, 0.22
     cell = min((fig_w - left - right - (ncols - 1) * gap_x) / ncols, 3.4)
-    title_h, header_h, sub_h, tick_h, bottom = 0.85, 1.25, 0.40, 0.32, 0.45
+    rows = _setup_lines(result, scene, method)
+    if "odometry" in info:
+        rows.insert(5, ("Odometry", info["odometry"]))
+    if "sim_time" in info:
+        rows.append(("Simulation time", info["sim_time"]))
+    if "slam_time" in info and method == SLAM:
+        rows.append(("SLAM time", info["slam_time"]))
+    rows += list(extra_rows or [])
+    per_col, row_h = -(-len(rows) // 3), 0.19
+    title_h, sub_h, tick_h, bottom = 0.85, 0.40, 0.32, 0.45
+    header_h = max(1.25, 0.2 + 0.27 + per_col * row_h)     # setup table grows with its rows
     pitch = sub_h + cell + tick_h
     fig_h = title_h + header_h + nrows * pitch + bottom
     fx = lambda inch: inch / fig_w  # noqa: E731
@@ -203,25 +225,19 @@ def plot_trajectories_indiv(result: Evaluation, path: str | Path, scene: dict | 
             sub.append(f"{len(tracks)} rovers")
         placed = [t for t in tracks if t.merged]
         if tracks:
-            # Estimate: one alignment for all rovers in its shared map (as drawn), so a wrong merge shows up;
-            # odometry: anchored per rover at its first GT pose (the rovers share no frame).
-            sub.append(f"mean ATE: odometry {_mean_m([t.ate_odometry for t in placed])}, "
-                       f"{short} {_mean_m([t.ate_optimized for t in placed])}")
+            # Anchored: odometry and estimate both start at each rover's first GT pose (comparable per rover).
+            # Joint: one alignment for all rovers in the estimate's shared map (as drawn), so a wrong merge shows.
+            sub.append(f"mean ATE anchored: odometry {_mean_m([t.ate_odometry for t in placed])}, "
+                       f"{short} {_mean_m([t.ate_optimized_anchored for t in placed])}  ·  "
+                       f"joint: {short} {_mean_m([t.ate_optimized for t in placed])}")
         fig.text(fx(left), fy(0.62), "  ·  ".join(sub), fontsize=10, color="0.35", va="top")
         fig.add_artist(Line2D([fx(left), 1 - fx(right)], [fy(title_h - 0.05)] * 2, color="0.75", lw=0.6))
 
         # Setup, in three columns of key/value rows.
-        rows = _setup_lines(result, scene, method)
-        if "odometry" in info:
-            rows.insert(5, ("Odometry", info["odometry"]))
-        if "sim_time" in info:
-            rows.append(("Simulation time", info["sim_time"]))
-        if "slam_time" in info and method == SLAM:
-            rows.append(("SLAM time", info["slam_time"]))
         top = title_h + 0.2
         fig.text(fx(left), fy(top), "Setup", fontsize=10, weight="bold", va="top")
         setup_w = fig_w - left - right - 4.5
-        col_w, per_col, row_h = setup_w / 3, -(-len(rows) // 3), 0.19
+        col_w = setup_w / 3
         for i, (key, value) in enumerate(rows):
             c, r = divmod(i, per_col)
             x, y = left + c * col_w, top + 0.27 + r * row_h
@@ -268,16 +284,28 @@ def plot_trajectories_indiv(result: Evaluation, path: str | Path, scene: dict | 
                     marker="o", ms=7, mfc="none", mec=color, mew=1.6)
             ax.text(0.075, y_name, f"rover_{track.robot_id}", transform=ax.transAxes, fontsize=10,
                     weight="bold", va="bottom")
-            odo = "–" if np.isnan(track.ate_odometry) else f"{track.ate_odometry:.2f} m"
-            est = f"{track.ate_optimized:.2f} m" if track.merged else ("not merged" if method == SLAM else "–")
-            # ATE line; each number in its trajectory's colour (pieces placed one after another).
-            pieces = [("Odometry ATE ", "0.35"), (odo, lines["odometry"]["color"] if odo != "–" else "0.35"),
-                      (f",  {short} ATE ", "0.35"), (est, color if track.merged else "0.35")]
-            renderer, x = fig.canvas.get_renderer(), 0.0
-            for text, tc in pieces:
-                t = ax.text(x, 1.0 + 0.05 / cell, text, transform=ax.transAxes, fontsize=8, color=tc,
-                            va="bottom", weight="normal" if tc == "0.35" else "bold")
-                x += t.get_window_extent(renderer).width / ax.get_window_extent(renderer).width
+            # ATE line (anchored odometry and estimate, then the estimate's joint ATE); numbers in their
+            # trajectory's colour, pieces placed one after another.
+            odo = _m(track.ate_odometry)
+            pieces = [("ATE  odometry ", "0.35"), (odo, lines["odometry"]["color"] if odo != "–" else "0.35")]
+            if track.merged:
+                pieces += [(f"  ·  {short} ", "0.35"), (_m(track.ate_optimized_anchored), color),
+                           ("  ·  joint ", "0.35"), (_m(track.ate_optimized), color)]
+            else:
+                pieces.append((f"  ·  {short} " + ("not merged" if method == SLAM else "–"), "0.35"))
+            renderer, size = fig.canvas.get_renderer(), 8.0
+            for _ in range(2):          # second pass: shrunk to the panel width if the first one overflowed
+                x, artists = 0.0, []
+                for text, tc in pieces:
+                    t = ax.text(x, 1.0 + 0.05 / cell, text, transform=ax.transAxes, fontsize=size, color=tc,
+                                va="bottom", weight="normal" if tc == "0.35" else "bold")
+                    artists.append(t)
+                    x += t.get_window_extent(renderer).width / ax.get_window_extent(renderer).width
+                if x <= 1.0:
+                    break
+                for t in artists:
+                    t.remove()
+                size *= 0.98 / x
 
         # Shared axis labels.
         grid_bottom = grid_top + nrows * pitch - tick_h
@@ -290,7 +318,8 @@ def plot_trajectories_indiv(result: Evaluation, path: str | Path, scene: dict | 
         plt.close(fig)
 
 
-def plot_trajectories(result: Evaluation, path: str | Path, scene: dict | None = None, method: str = SLAM) -> None:
+def plot_trajectories(result: Evaluation, path: str | Path, scene: dict | None = None, method: str = SLAM,
+                      extra_rows: list[tuple[str, str]] | None = None) -> None:
     """All rovers in one top-down plot (GT, odometry, estimate), with a side panel of rovers, legend and setup.
 
     Rovers are told apart by the estimate's colour and the hollow dot next to their id; ground truth and
@@ -304,8 +333,12 @@ def plot_trajectories(result: Evaluation, path: str | Path, scene: dict | None =
 
     lines, labels = _lines(method), _labels(method)
     short = _short(method)
+    setup = _setup_lines(result, scene, method) + list(extra_rows or [])
+    # Side panel height in 13 pt rows (rover table, legend, setup); the figure grows so that it fits.
+    n_rows = 5.3 + len(result.tracks) + 2.2 + 9.9 + 1.4 + len(setup) + 1.0
+    fig_h = max(6.5, n_rows * 13.0 / 72.0 / 0.86)
     with plt.rc_context(S.rc()):
-        fig = plt.figure(figsize=(10.5, 6.5))
+        fig = plt.figure(figsize=(10.5, fig_h))
         gs = fig.add_gridspec(1, 2, width_ratios=(1.0, 0.42), wspace=0.04, left=0.07, right=0.985, top=0.95,
                               bottom=0.09)
         ax, side = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
@@ -335,7 +368,7 @@ def plot_trajectories(result: Evaluation, path: str | Path, scene: dict | None =
         # Side panel, laid out top-down in rows of fixed height.
         bbox = side.get_position()
         row = 13.0 / (bbox.height * fig.get_figheight() * 72.0)  # 13 pt per row, in axes fraction
-        x0, cols = 0.04, (0.04, 0.50, 0.76)
+        x0, cols = 0.04, (0.04, 0.42, 0.63, 0.82)
         y = 1.0
         txt = dict(fontsize=8.5, va="top", transform=side.transAxes)
         rule = dict(color="0.6", lw=0.5, transform=side.transAxes, clip_on=False)
@@ -346,26 +379,28 @@ def plot_trajectories(result: Evaluation, path: str | Path, scene: dict | None =
             y -= 1.4 * row
 
         # Section 1: rovers (hollow dot in the rover colour), with each rover's ATE.
-        heading("Rovers  ·  ATE (RMSE [m])")
-        for x, head in zip(cols, ("Rover", "Odometry", short)):
+        heading("Rovers  ·  ATE (RMSE [m], anchored | joint)")
+        for x, head in zip(cols, ("Rover", "Odometry", short, "joint")):
             side.text(x + (0.08 if x == x0 else 0.0), y, head, color="0.35", **txt)
         y -= 1.1 * row
         side.plot([x0, 0.98], [y, y], **rule)
         y -= 0.3 * row
-        ate = [(t.robot_id, t.ate_odometry, t.ate_optimized) for t in result.tracks]
-        for track, (rid, odo, opt) in zip(result.tracks, ate):
+        ate = [(t.robot_id, t.ate_odometry, t.ate_optimized_anchored, t.ate_optimized) for t in result.tracks]
+        for track, (rid, odo, anch, opt) in zip(result.tracks, ate):
             side.plot([x0 + 0.025], [y - 0.42 * row], ls="", marker="o", ms=6, mfc="none",
                       mec=S.rover_color(rid), mew=1.4, transform=side.transAxes, clip_on=False)
             side.text(cols[0] + 0.08, y, f"rover_{rid}", **txt)
             side.text(cols[1], y, "–" if np.isnan(odo) else f"{odo:.3f}", **txt)
             if track.merged:
-                side.text(cols[2], y, f"{opt:.3f}", **txt)
+                side.text(cols[2], y, "–" if np.isnan(anch) else f"{anch:.3f}", **txt)
+                side.text(cols[3], y, f"{opt:.3f}", **txt)
             else:
                 side.text(cols[2], y, "not merged" if method == SLAM else "–", color="0.45", style="italic", **txt)
             y -= row
         side.plot([x0, 0.98], [y, y], **rule)
         y -= 0.3 * row
-        means = ("Mean", f"{np.nanmean([a[1] for a in ate]):.3f}", f"{np.nanmean([a[2] for a in ate]):.3f}")
+        finite = [[a[i] for a in ate if np.isfinite(a[i])] for i in (1, 2, 3)]
+        means = ("Mean", *(f"{np.mean(v):.3f}" if v else "–" for v in finite))
         for x, val in zip(cols, means):
             side.text(x + (0.08 if x == x0 else 0.0), y, val, weight="bold", **txt)
         y -= 2.2 * row
@@ -380,7 +415,7 @@ def plot_trajectories(result: Evaluation, path: str | Path, scene: dict | None =
 
         # Section 3: setup.
         heading("Setup")
-        for key, value in _setup_lines(result, scene, method):
+        for key, value in setup:
             side.text(x0, y, key, color="0.35", **txt)
             side.text(x0 + 0.34, y, value, **txt)
             y -= row

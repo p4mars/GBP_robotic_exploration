@@ -53,7 +53,6 @@ from gbp.n5 import covariance_pass, save_state  # noqa: E402
 from gbp.consistency import covariance_ratio, summarize_covariance_ratio  # noqa: E402
 from gbp.reference import gauss_newton_reference  # noqa: E402
 from visualization import gbp_plots as plots  # noqa: E402
-from visualization.trajectories import plot_trajectories_indiv  # noqa: E402
 from gbp_phase_a import (  # noqa: E402   tools/ is on sys.path when run as a script
     drift_of, gbp_kwargs_of, mean_ate, new_result_dir, obs_kwargs_of, trajectory_eval_poses, write_rows,
 )
@@ -355,8 +354,6 @@ def evaluate_phase_c(args) -> None:
     eval_c1 = trajectory_eval_poses(data, est_c1, cslam)
     eval_a = trajectory_eval_poses(data, est_a, cslam)
     write_ate_csv(eval_c1, out / "ate.csv")
-    scene = yaml.safe_load((run_dir / "scene.yaml").read_text())
-    plot_trajectories_indiv(eval_c1, out / "trajectories_indiv.png", scene, run_dir, method="gbp_c1")
     write_estimate_npz(result, est_c1, est_a, out / "estimate.npz")
     write_results(result, cslam, est_c1, est_a, out, gbp_kwargs.get("schedule", "flood"))
 
@@ -413,6 +410,9 @@ def evaluate_phase_c(args) -> None:
                             gbp={**gbp_kwargs, "prior_sigma": PRIOR_SIGMA, "weak_prior_sigma": WEAK_PRIOR_SIGMA,
                                  "cov_method": args.cov_method, "cov_alpha": args.cov_alpha},
                             c1={**c1_kwargs, "keyframe_step": int(result["step"])})
+    # after session.yaml / summary.yaml / estimate.npz: the figure's setup rows come from them
+    from eval_session import plot_gbp_session  # noqa: E402   same figure as tools/eval_session.py
+    plot_gbp_session(eval_c1, out, run_dir, "gbp_c1")
 
     print(yaml.safe_dump(summary, sort_keys=False))
     print(f"wrote {out}")

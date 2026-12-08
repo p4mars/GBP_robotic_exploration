@@ -8,7 +8,7 @@ check the merged map against the ground truth.
 SRB container                       Swarm-SLAM container (docker/)
 multi_rover_setup.py ──> <run>/ ──> run_to_bags.py ──> <run>/slam/<session>/bags/r<id>/, session.yaml
                                     srb_rgbd.launch.py ──> <run>/slam/<session>/logs/ (cslam logs)
-                                    eval_slam.py ──> <run>/slam/<session>/{trajectories_indiv,loop_closures}.png, ate.csv
+                                    eval_session.py ──> <run>/slam/<session>/{trajectories_indiv,loop_closures}.png, ate.csv
 ```
 
 Every pipeline trigger is a **session** `<run>/slam/<yy-mm-dd_HH-MM>_<vo|gt>/` with its own bags,
@@ -69,7 +69,7 @@ with (`srb_rgbd.yaml`), and `--label` is appended to the session folder name.
 5. Evaluate (a run folder means its newest session; pass a session folder for an older one):
 
    ```bash
-   python3 multi_rover_slam/tools/eval_slam.py $RUN/slam/latest
+   python3 multi_rover_slam/tools/eval_session.py $RUN/slam/latest
    ```
 
 While the launch runs, `ros2 topic echo /cslam/inter_robot_loop_closure` shows the loop-closure
@@ -114,7 +114,7 @@ rclpy. The Swarm-SLAM side stays unchanged; only `ros2 bag play` is dropped.
 | `bags/r<id>/` | The rosbags replayed in this session |
 | `logs/<date>_experiment_robot_<id>/<date>/` | Raw cslam logs: `optimized_global_pose_graph.g2o`, `initial_global_pose_graph.g2o`, `pose_timestamps<id>.csv` and `log.csv` |
 | `trajectories_indiv.png` | One top-down panel per rover: ground truth, odometry and optimized; red circles mark inter-robot loop closures (default plot) |
-| `trajectories.png` | All rovers in one plot (`eval_slam.py --plot combined`) |
+| `trajectories.png` | All rovers in one plot (`eval_session.py --plot combined`) |
 | `loop_closures.png` | Camera images of the matched keyframe pairs, to check by eye |
 | `ate.csv` | Per-rover ATE (RMSE in metres) of odometry and of optimized keyframe positions |
 | `vo_health.csv` | VO sessions: per rover, frames in the bag vs. frames `rgbd_odometry` processed and tracked (from `pipeline.log`) |

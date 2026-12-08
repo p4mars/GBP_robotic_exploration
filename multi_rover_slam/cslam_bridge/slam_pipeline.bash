@@ -82,5 +82,5 @@ if [[ -f "${SESSION}/replay_failed.txt" ]]; then
     fastdds shm clean >/dev/null 2>&1 || true
     exit 1
 fi
-python3 multi_rover_slam/tools/eval_slam.py "${SESSION}"
+python3 multi_rover_slam/tools/eval_session.py "${SESSION}"
 echo "[slam_pipeline] done: ${SESSION}"

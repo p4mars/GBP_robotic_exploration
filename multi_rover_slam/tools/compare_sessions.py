@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the cslam sessions of a run side by side: their summary.yaml (written by eval_slam.py) as one table.
+"""Compare the cslam sessions of a run side by side: their summary.yaml (written by eval_session.py) as one table.
 
 Usage:
     python3 multi_rover_slam/tools/compare_sessions.py <run_dir> [<run_dir> ...]   # all cslam sessions of each run
@@ -27,7 +27,7 @@ COLUMNS = [
 def cslam_table(found: list[Path]) -> None:
     rows = [(p.name, yaml.safe_load((p / "summary.yaml").read_text())) for p in found if (p / "summary.yaml").is_file()]
     if not rows:
-        print("no cslam summary.yaml found (run eval_slam.py on the sessions)")
+        print("no cslam summary.yaml found (run eval_session.py on the sessions)")
         return
     width = max(len(name) for name, _ in rows)
     print(f"{'session':<{width}} " + " ".join(f"{label:>11}" for _, label in COLUMNS))

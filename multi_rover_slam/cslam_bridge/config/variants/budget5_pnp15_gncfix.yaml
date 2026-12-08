@@ -43,7 +43,7 @@
       enable_broadcast_tf_frames: true
       gnc_odometry_known_inliers: true             # srb fork fix: odometry factors are GNC known inliers
     evaluation:
-      enable_logs: true                            # was false; g2o + stamps for tools/eval_slam.py
+      enable_logs: true                            # was false; g2o + stamps for tools/eval_session.py
       enable_pose_timestamps_recording: true       # keyframe -> stamp, to match ground truth (needs enable_logs)
       enable_gps_recording: false
       gps_topic: "gps/fix"
