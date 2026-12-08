@@ -928,3 +928,65 @@ def test_bias_run_gbp_matches_reference(schedule):
     np.testing.assert_allclose([bv.mean for bv in graph.biases], out["mean"], atol=1e-7)
     with pytest.raises(ValueError):
         P.run_gbp(biased_scene()[1], schedule="flood")
+
+
+# ====================================================================== N5: weighted cross-rover information
+
+def converged_local(graph, tol=1e-12, max_rounds=3000, **kw):
+    for _ in range(max_rounds):
+        if P.local_round(graph, **kw) < tol:
+            return graph
+    raise AssertionError("local rounds did not converge")
+
+
+def test_n5_alpha_one_equals_plain_local():
+    """cov_method alpha with α = 1 gives the plain local schedule's beliefs."""
+    _, g1, _ = biased_scene()
+    _, g2, _ = biased_scene()
+    P.linearize(g1)
+    P.linearize(g2)
+    converged_local(g1)
+    converged_local(g2, cov_method="alpha", alpha=1.0)
+    assert g1.cross_weight is None
+    for v1, v2 in zip(g1.variables, g2.variables):
+        np.testing.assert_allclose(v1.belief.Lam, v2.belief.Lam, rtol=1e-9, atol=1e-6)
+        np.testing.assert_allclose(v1.belief.mean(), v2.belief.mean(), atol=1e-10)
+
+
+def test_n5_alpha_below_one_inflates_every_covariance():
+    """α < 1 makes every pose covariance larger (Loewner order) than plain GBP's."""
+    _, g1, _ = biased_scene()
+    _, g2, _ = biased_scene()
+    P.linearize(g1)
+    P.linearize(g2)
+    converged_local(g1)
+    converged_local(g2, cov_method="alpha", alpha=0.5)
+    assert g2.cross_weight == [0.5] * len(g2.chains)
+    for v1, v2 in zip(g1.variables, g2.variables):
+        diff = v2.belief.cov() - v1.belief.cov()
+        assert np.linalg.eigvalsh(0.5 * (diff + diff.T)).min() > -1e-12
+
+
+def test_n5_degree_weights():
+    """degree: α_r = 1 / number of neighbouring rovers (3 rovers, all linked: 1/2)."""
+    _, graph, _ = biased_scene()
+    neigh = P.rover_neighbours(graph)
+    assert all(len(n) == 2 for n in neigh), neigh
+    assert P.rover_alphas(graph, "degree") == [0.5, 0.5, 0.5]
+    assert P.rover_alphas(graph, "none") == [1.0, 1.0, 1.0]
+    with pytest.raises(ValueError):
+        P.rover_alphas(graph, "bogus")
+
+
+def test_n5_ci_weight():
+    """ci_weight: no foreign information → 1; overwhelming foreign information → small ω; interior
+    optimum of log det."""
+    rng = np.random.default_rng(0)
+    A = rng.normal(size=(6, 6))
+    own = A @ A.T + 6 * np.eye(6)
+    assert P.ci_weight(own, np.zeros((6, 6))) == 1.0
+    assert P.ci_weight(own, 1e6 * own) < 0.01
+    foreign = np.diag([1e3, 1e3, 1e3, 0, 0, 0])
+    w = P.ci_weight(own, foreign)
+    f = lambda x: np.linalg.slogdet(x * own + (1 - x) * foreign)[1]   # noqa: E731
+    assert f(w) >= max(f(w - 1e-3), f(w + 1e-3)) - 1e-9 and 0 < w < 1

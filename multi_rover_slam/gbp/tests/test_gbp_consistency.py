@@ -172,3 +172,23 @@ def test_bias_driver_reference_only(tmp_path):
     assert len(summary["bias"]) == 9
     row = summary["bias"][0]
     assert row["ref_sigma_deg_per_m"] > 0 and "gbp_mean_deg_per_m" not in row
+
+
+# ====================================================================== N5: covariance ratio
+
+def test_covariance_ratio():
+    rng = np.random.default_rng(4)
+    A = rng.normal(size=(6, 6))
+    S = A @ A.T + np.eye(6)
+    rows = C.covariance_ratio(np.array([S, 2 * S]), np.array([S, S]))
+    assert np.allclose([rows[0]["ratio_min"], rows[0]["ratio_max"]], 1.0)
+    assert np.allclose([rows[1]["ratio_mean"], rows[1]["ratio_min"]], 2.0)
+    # anisotropic: S_est = L diag(d) Lᵀ with S_ref = L Lᵀ → eigenvalues d
+    L = np.linalg.cholesky(S)
+    d = np.array([0.5, 1, 1, 2, 3, 4])
+    (row,) = C.covariance_ratio(np.array([L @ np.diag(d) @ L.T]), np.array([S]))
+    assert np.isclose(row["ratio_min"], 0.5) and np.isclose(row["ratio_max"], 4.0)
+    assert np.isclose(row["ratio_mean"], d.mean())
+    assert len(C.covariance_ratio(np.array([S, S]), np.array([S, S]), skip={0})) == 1
+    s = C.summarize_covariance_ratio(rows)
+    assert s["frac_min_ge_1"] == 1.0

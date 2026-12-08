@@ -265,6 +265,9 @@ class PoseGraph:
     chains: list[list[int]]                 # per rover: odometry factor ids, k = 0 .. K-2 in order
     keyframes: np.ndarray                   # (K,) frame index of each keyframe, shared by all rovers
     biases: list[BiasVariable] = field(default_factory=list)   # one per rover with bias_mode "variable"
+    # N5 covariance pass: per rover, the weight its belief gives to messages from cross-rover nodes
+    # (alpha / degree / CI, set by local_solve). None = plain GBP, every message counted once.
+    cross_weight: list[float] | None = None
 
 
 def segment_steps(
@@ -508,6 +511,11 @@ def _nodes(graph: PoseGraph, factor_ids) -> list[PairFactor]:
     return graph.factors if factor_ids is None else [graph.factors[fid] for fid in factor_ids]
 
 
+def _weighted(g: Gaussian, w: float) -> Gaussian:
+    """w · g in information form (eta and Lam scaled together: same mean, covariance / w)."""
+    return g if w == 1.0 else Gaussian(w * g.eta, w * g.Lam)
+
+
 def send_variable_messages(
     graph: PoseGraph,
     comm: Comm | None = None,
@@ -518,11 +526,15 @@ def send_variable_messages(
     "my belief minus what you told me".
     """
     V = graph.variables
+    w = graph.cross_weight
     for fn in _nodes(graph, factor_ids):
         rover_a, rover_b = V[fn.a].rover, V[fn.b].rover
-        fn.inbox_a = V[fn.a].belief - fn.msg_to_a       # always local (a owns the node)
-        if not crosses_link(graph, fn)  or  comm is None  or  comm.deliver(src=rover_b, dst=rover_a):
-            fn.inbox_b = V[fn.b].belief - fn.msg_to_b   # b → a over the link
+        crossing = crosses_link(graph, fn)
+        # N5: a belief that weighted this node's message by w must subtract the weighted message
+        w_a, w_b = (w[rover_a], w[rover_b]) if (w is not None and crossing) else (1.0, 1.0)
+        fn.inbox_a = V[fn.a].belief - _weighted(fn.msg_to_a, w_a)      # always local (a owns the node)
+        if not crossing  or  comm is None  or  comm.deliver(src=rover_b, dst=rover_a):
+            fn.inbox_b = V[fn.b].belief - _weighted(fn.msg_to_b, w_b)  # b → a over the link
                                                         # dropped: inbox_b keeps its old value 
                                                         # (a stale message, GBP tolerates that)
 
@@ -752,7 +764,9 @@ def sweep_round(
 
 def local_solve(
     graph: PoseGraph,
-    rover: int
+    rover: int,
+    alpha: float = 1.0,         # N5: weight of the information from cross-rover nodes (1 = plain GBP)
+    ci: bool = False            # N5: covariance intersection between own and cross-rover information
     ) -> None:
     """
     Exact inference inside one rover: its pose priors, the messages its poses currently receive from
@@ -765,6 +779,14 @@ def local_solve(
     backward sweep; with a bias variable the chain and the bias form loops that loopy GBP handles badly
     (the damped bias star diverges on the recorded runs), and the local solve removes them.
     Odometry-node messages are not used or updated; beliefs are no longer prior + Σ messages.
+
+    N5 (covariance pass): the rover's information is split into own (priors, chain, bias prior, intra-rover
+    nodes) and foreign (messages from cross-rover nodes). The solve uses
+        alpha:  Λ = Λ_own + α Λ_foreign
+        ci:     Λ = ω Λ_own + (1 − ω) Λ_foreign, ω ∈ (0, 1] maximizing log det Λ (covariance intersection)
+    (η alike) and records the weight of the foreign messages in graph.cross_weight[rover], so that
+    send_variable_messages subtracts each message with the weight it entered the belief with. With
+    alpha = 1 and ci = False, graph.cross_weight is left untouched (plain GBP).
     """
     chain = graph.chains[rover]
     chain_set = set(chain)
@@ -773,16 +795,25 @@ def local_solve(
     n_pose = 6 * len(var_ids)
     has_bias = bool(graph.biases)
     size = n_pose + (1 if has_bias else 0)
-    eta, Lam = np.zeros(size), np.zeros((size, size))
+    eta, Lam = np.zeros(size), np.zeros((size, size))              # own
+    eta_f, Lam_f = np.zeros(size), np.zeros((size, size))          # foreign (cross-rover nodes)
 
     for v_id in var_ids:
         s_ = slice(6 * local[v_id], 6 * local[v_id] + 6)
         g = graph.variables[v_id].prior
+        gf = Gaussian.zeros(6)
         for fid in graph.variables[v_id].factor_ids:
-            if fid not in chain_set:
-                g = g + message_to(graph.factors[fid], v_id)
+            if fid in chain_set:
+                continue
+            fn = graph.factors[fid]
+            if crosses_link(graph, fn):
+                gf = gf + message_to(fn, v_id)
+            else:
+                g = g + message_to(fn, v_id)
         eta[s_] += g.eta
         Lam[s_, s_] += g.Lam
+        eta_f[s_] += gf.eta
+        Lam_f[s_, s_] += gf.Lam
     for fid in chain:
         fn = graph.factors[fid]
         idx = np.r_[6 * local[fn.a]:6 * local[fn.a] + 6, 6 * local[fn.b]:6 * local[fn.b] + 6]
@@ -794,6 +825,17 @@ def local_solve(
         bv = graph.biases[rover]
         eta[n_pose] += bv.prior.eta[0]
         Lam[n_pose, n_pose] += bv.prior.Lam[0, 0]
+
+    w_own, w_for = 1.0, float(alpha)
+    if ci:
+        w_own = ci_weight(Lam, Lam_f)
+        w_for = 1.0 - w_own
+    if ci or alpha != 1.0:
+        if graph.cross_weight is None:
+            graph.cross_weight = [1.0] * len(graph.chains)
+        graph.cross_weight[rover] = w_for
+    eta = w_own * eta + w_for * eta_f
+    Lam = w_own * Lam + w_for * Lam_f
 
     cov = np.linalg.inv(0.5 * (Lam + Lam.T))
     mu = cov @ eta
@@ -807,20 +849,89 @@ def local_solve(
         graph.biases[rover].belief = Gaussian(np.array([w * mu[n_pose]]), np.array([[w]]))
 
 
+def ci_weight(
+    Lam_own: np.ndarray,        # (n,n) own information, positive definite
+    Lam_for: np.ndarray,        # (n,n) foreign information, positive semi-definite (may be 0)
+    iters: int = 40,
+    w_min: float = 1e-3
+    ) -> float:                 # ω ∈ [w_min, 1]
+    """
+    Covariance-intersection weight: ω maximizing log det(ω Λ_own + (1 − ω) Λ_foreign) (= minimizing the
+    determinant of the fused covariance). log det is concave in ω, so a golden-section search finds the
+    maximum. ω = 1 (foreign information ignored) when there is none or it does not pay off.
+    """
+    if not Lam_for.any():
+        return 1.0
+
+    def f(w: float) -> float:
+        sign, logdet = np.linalg.slogdet(w * Lam_own + (1.0 - w) * Lam_for)
+        return logdet if sign > 0 else -np.inf
+
+    g = 0.5 * (np.sqrt(5.0) - 1.0)
+    lo, hi = w_min, 1.0
+    x1, x2 = hi - g * (hi - lo), lo + g * (hi - lo)
+    f1, f2 = f(x1), f(x2)
+    for _ in range(iters):
+        if f1 < f2:
+            lo, x1, f1 = x1, x2, f2
+            x2 = lo + g * (hi - lo)
+            f2 = f(x2)
+        else:
+            hi, x2, f2 = x2, x1, f1
+            x1 = hi - g * (hi - lo)
+            f1 = f(x1)
+    best = 0.5 * (lo + hi)
+    return 1.0 if f(1.0) >= f(best) else best
+
+
+def rover_neighbours(graph: PoseGraph) -> list[set[int]]:
+    """Per rover, the other rovers it shares at least one cross-rover node with."""
+    out: list[set[int]] = [set() for _ in graph.chains]
+    for fn in graph.factors:
+        ra, rb = graph.variables[fn.a].rover, graph.variables[fn.b].rover
+        if ra != rb:
+            out[ra].add(rb)
+            out[rb].add(ra)
+    return out
+
+
+COV_METHODS = ("none", "alpha", "degree", "ci")
+
+
+def rover_alphas(
+    graph: PoseGraph,
+    cov_method: str = "none",
+    alpha: float = 1.0
+    ) -> list[float]:
+    """Per rover weight of cross-rover information for local_solve: 1 ("none", "ci"), alpha ("alpha"),
+    1 / number of neighbouring rovers ("degree"; decentralized, each rover knows its neighbours)."""
+    if cov_method not in COV_METHODS:
+        raise ValueError(f"cov_method must be one of {COV_METHODS}, got {cov_method!r}")
+    if cov_method == "alpha":
+        return [float(alpha)] * len(graph.chains)
+    if cov_method == "degree":
+        return [1.0 / max(1, len(n)) for n in rover_neighbours(graph)]
+    return [1.0] * len(graph.chains)
+
+
 def local_round(
     graph: PoseGraph,
     damping: float = 0.0,
-    comm: Comm | None = None
+    comm: Comm | None = None,
+    cov_method: str = "none",   # N5: "none" | "alpha" | "degree" | "ci" (see local_solve)
+    alpha: float = 1.0          # N5: the weight for cov_method "alpha"
     ) -> float:
     """
     One round of the "local" schedule: an exact local_solve on every rover (using the sighting messages
     of the previous round), then one exchange over all non-chain nodes (sightings, through Comm).
     Returns the largest change of a belief mean (poses and biases), inf while any belief is singular.
+    cov_method other than "none" is the N5 covariance pass (gbp.n5.covariance_pass).
     """
     before = _belief_means(graph)
     before_bias = [float(bv.belief.mean()[0]) if is_informative(bv.belief) else None for bv in graph.biases]
+    alphas = rover_alphas(graph, cov_method, alpha)
     for rover in range(len(graph.chains)):
-        local_solve(graph, rover)
+        local_solve(graph, rover, alpha=alphas[rover], ci=(cov_method == "ci"))
 
     largest = 0.0
     for v, old in zip(graph.variables, before):

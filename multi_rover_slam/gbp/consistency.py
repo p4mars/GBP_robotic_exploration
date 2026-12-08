@@ -209,3 +209,41 @@ def summarize_consistency(
                         "nees_trans_mean": float(np.mean([r[f"nees_{m}_trans"] for r in pose_rows]))}
         out["poses"] = poses
     return out
+
+
+# ====================================================================== N5: covariance against the reference
+
+def covariance_ratio(
+    cov_est: np.ndarray,        # (N,6,6) covariances to check (GBP)
+    cov_ref: np.ndarray,        # (N,6,6) the exact marginals (Gauss-Newton reference)
+    skip: set[int] | None = None,   # indices to leave out (the gauge pose)
+    ) -> list[dict]:            # one row per pose: index, ratio_mean, ratio_min, ratio_max
+    """
+    Per pose, the eigenvalues of Σ_ref⁻¹ Σ_est (computed as L⁻¹ Σ_est L⁻ᵀ with Σ_ref = L Lᵀ): how much
+    larger the estimate's variance is than the exact one, per direction. ratio_mean = trace / 6,
+    ratio_min ≥ 1 means "not overconfident in any direction" relative to the best achievable covariance.
+    Unlike NEES this needs no ground truth and has no sampling noise.
+    """
+    skip = skip or set()
+    rows = []
+    for i, (Se, Sr) in enumerate(zip(cov_est, cov_ref)):
+        if i in skip:
+            continue
+        L = np.linalg.cholesky(0.5 * (Sr + Sr.T))
+        Li = np.linalg.inv(L)
+        M = Li @ Se @ Li.T
+        ev = np.linalg.eigvalsh(0.5 * (M + M.T))
+        rows.append({"index": i, "ratio_mean": float(ev.mean()), "ratio_min": float(ev.min()),
+                     "ratio_max": float(ev.max())})
+    return rows
+
+
+def summarize_covariance_ratio(rows: list[dict]) -> dict:
+    """Mean and median of the ratios, and the fraction of poses with ratio_min ≥ 1 (not overconfident)."""
+    out = {"n": len(rows)}
+    for k in ("ratio_mean", "ratio_min", "ratio_max"):
+        v = np.array([r[k] for r in rows])
+        out[f"{k}_mean"] = float(v.mean())
+        out[f"{k}_median"] = float(np.median(v))
+    out["frac_min_ge_1"] = float(np.mean([r["ratio_min"] >= 1.0 - 1e-9 for r in rows]))   # round-off
+    return out

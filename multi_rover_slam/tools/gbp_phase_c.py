@@ -48,7 +48,9 @@ from gbp.export import gbp_results  # noqa: E402
 from gbp.factors import PriorFactor, build_factors  # noqa: E402
 from gbp.init import initialize  # noqa: E402
 from gbp.lie import inv  # noqa: E402
-from gbp.poses import build_pose_graph, keyframe_grid, run_gbp  # noqa: E402
+from gbp.poses import COV_METHODS, build_pose_graph, keyframe_grid, run_gbp  # noqa: E402
+from gbp.n5 import covariance_pass, save_state  # noqa: E402
+from gbp.consistency import covariance_ratio, summarize_covariance_ratio  # noqa: E402
 from gbp.reference import gauss_newton_reference  # noqa: E402
 from visualization import gbp_plots as plots  # noqa: E402
 from visualization.trajectories import plot_trajectories_indiv  # noqa: E402
@@ -215,6 +217,8 @@ def write_diagnostics(result: dict, run_dir: Path, out: Path) -> dict:
     estimates = {"ref": (result["X_ref"], result["cov_ref"])}
     if result["X_gbp"] is not None:
         estimates["gbp"] = (result["X_gbp"], result["cov_gbp"])
+    if result.get("cov_pass") is not None:          # N5: GBP means, covariances of the covariance pass
+        estimates["gbp_cov"] = (result["X_gbp"], result["cov_pass"]["cov"])
     pose_rows = pose_consistency(graph, X_true, estimates)
 
     for rows, name in ((odom_rows, "factor_consistency_odometry.csv"),
@@ -222,7 +226,13 @@ def write_diagnostics(result: dict, run_dir: Path, out: Path) -> dict:
                        (pose_rows, "pose_consistency.csv")):
         if rows:
             write_rows(rows, out / name)
-    return summarize_consistency(odom_rows, sight_rows, pose_rows, list(estimates))
+    block = summarize_consistency(odom_rows, sight_rows, pose_rows, list(estimates))
+    gauge = {graph.index[0, 0]}
+    ratios = {m: summarize_covariance_ratio(covariance_ratio(cov, result["cov_ref"], gauge))
+              for m, (_, cov) in estimates.items() if m != "ref"}
+    if ratios:
+        block["cov_ratio"] = ratios                 # N5: Σ_ref⁻¹ Σ_est per pose, against the reference
+    return block
 
 
 def bias_summary(result: dict) -> list[dict] | None:
@@ -320,6 +330,20 @@ def evaluate_phase_c(args) -> None:
     result = run_once(run_dir, drift, obs_kwargs, gbp_kwargs, c1_kwargs)
     out = new_result_dir(run_dir, args.label, suffix="gt_gbpC1", root=args.out_root)
     graph, data = result["graph"], result["data"]
+    result["cov_pass"] = None
+    if args.cov_method != "none":
+        if gbp_kwargs["schedule"] != "local":
+            raise SystemExit("--cov-method needs --schedule local")
+        t0 = time.perf_counter()
+        result["cov_pass"] = covariance_pass(graph, args.cov_method, args.cov_alpha,
+                                             inner=args.inner, tol=args.tol)
+        result["cov_pass"]["runtime_s"] = time.perf_counter() - t0
+    if args.save_state:
+        save_state(out / "state.pkl", graph=graph, X_gbp=result["X_gbp"], cov_gbp=result["cov_gbp"],
+                   X_ref=result["X_ref"], cov_ref=result["cov_ref"], X_true=result["X_true"],
+                   bias_ref=result["bias_ref"], drift=drift, marker=result["marker"],
+                   keyframes=result["keyframes"], run=run_dir.name, schedule=gbp_kwargs["schedule"],
+                   tol=args.tol, inner=args.inner)
 
     rows = pose_metrics(graph, result["X_true"], result["X_init"], result["X_gbp"],
                         result["cov_gbp"], result["X_ref"], result["cov_ref"])
@@ -373,13 +397,21 @@ def evaluate_phase_c(args) -> None:
     }
     if args.diagnose:
         summary["consistency"] = write_diagnostics(result, run_dir, out)
+    if result["cov_pass"] is not None:
+        cp = result["cov_pass"]
+        summary["cov_pass"] = {"method": args.cov_method, "alpha": args.cov_alpha, "rounds": int(cp["rounds"]),
+                               "converged": cp["converged"], "runtime_s": round(float(cp["runtime_s"]), 2),
+                               "shift_trans_m_max": float(cp["shift_trans_m"].max()),
+                               "shift_rot_deg_max": float(cp["shift_rot_deg"].max()),
+                               "weights": [float(w) for w in cp["weights"]]}
     if graph.biases:
         summary["bias"] = bias_summary(result)
     (out / "summary.yaml").write_text(yaml.safe_dump(summary, sort_keys=False))
     sessions.write_manifest(out, run=run_dir.name, created=datetime.now().isoformat(timespec="seconds"),
                             backend="gbp_poses", stage="C1", odom="gt_drift", cslam_session=cslam_session.name,
                             drift=drift, observations=obs_kwargs,
-                            gbp={**gbp_kwargs, "prior_sigma": PRIOR_SIGMA, "weak_prior_sigma": WEAK_PRIOR_SIGMA},
+                            gbp={**gbp_kwargs, "prior_sigma": PRIOR_SIGMA, "weak_prior_sigma": WEAK_PRIOR_SIGMA,
+                                 "cov_method": args.cov_method, "cov_alpha": args.cov_alpha},
                             c1={**c1_kwargs, "keyframe_step": int(result["step"])})
 
     print(yaml.safe_dump(summary, sort_keys=False))
@@ -404,9 +436,11 @@ def write_results(result: dict, cslam, est_c1: list[np.ndarray], est_a: list[np.
     K = len(result["keyframes"])
     est_ref = rover_trajectories(graph, list(result["X_ref"]), data.odom)
     covs = {}
+    # with an N5 covariance pass, GBP's reported covariances are the pass's (means stay GBP's)
+    cov_gbp = result["cov_pass"]["cov"] if result.get("cov_pass") is not None else result["cov_gbp"]
     for j, stream in enumerate(data.streams):
         ids = [graph.index[j, k] for k in range(K)]
-        covs[("gbp_c1", stream.robot_id)] = (result["keyframes"], result["cov_gbp"][ids])
+        covs[("gbp_c1", stream.robot_id)] = (result["keyframes"], cov_gbp[ids])
         covs[("reference_c1", stream.robot_id)] = (result["keyframes"], result["cov_ref"][ids])
     res = gbp_results(data.streams, cslam, data.odom,
                       {"phase_a": est_a, "gbp_c1": est_c1, "reference_c1": est_ref}, data.gt_frames[0], covs,
@@ -476,6 +510,11 @@ def main(argv: list[str] | None = None) -> None:
                         help="also write the consistency diagnostics (always on with --reference-only)")
     parser.add_argument("--label", help="suffix of the result folder (letters, digits, '-', '.')")
     parser.add_argument("--out-root", type=Path, default=None, help="result folder root (default <run>/gbp)")
+    parser.add_argument("--save-state", action="store_true",
+                        help="write state.pkl (converged graph, truth, reference) for tools/gbp_n5.py")
+    parser.add_argument("--cov-method", choices=COV_METHODS, default="none",
+                        help="N5 covariance pass after GBP (schedule local): alpha | degree | ci")
+    parser.add_argument("--cov-alpha", type=float, default=0.5, help="weight for --cov-method alpha")
 
     evaluate_phase_c(parser.parse_args(argv))
 
